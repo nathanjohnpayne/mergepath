@@ -602,11 +602,23 @@ p4b_probe() {  # <pr-body> -> prints "rc=<n> <first stderr line>"
     bash scripts/phase-4b-review.sh 123 --repo o/r --head abc123 \
       --diff-file "$d/diff.txt" --dry-run 2>&1)" || rc=$?
   rm -rf "$d"
+  # Phase 4b is DISABLED by default (`enabled != true`), and exits 5 before it
+  # reads a body at all. On a consumer that is not an edge case, it is the only
+  # path: no consumer carries a `phase_4b` block, so every one of them exits 5
+  # here. An assertion that treats rc=5 as "rejected, but not via the contract"
+  # reds the required lint on every consumer while passing on the hub, where
+  # phase-4b happens to be enabled -- the classic propagated-self-test trap.
+  # Report it distinctly so the callers can SKIP rather than misread it.
+  if [ "$rc" = "5" ]; then
+    printf 'disabled rc=5'
+    return 0
+  fi
   printf 'rc=%s %s' "$rc" "$(printf '%s\n' "$out" | grep -m1 -iE 'contract|Authoring-Agent' || true)"
 }
 
 p4b_bad="$(p4b_probe "$(printf 'Authoring-Agent: nobody\n\n## Self-Review\n\n- ok.\n')")"
 case "$p4b_bad" in
+  disabled*) ok "phase-4b automation is disabled here; the unknown-agent probe does not apply (rc=5)" ;;
   rc=0*) bad "phase-4b ACCEPTED a body with an unknown Authoring-Agent: $p4b_bad" ;;
   *contract*|*Authoring-Agent*) ok "phase-4b rejects an unknown Authoring-Agent, and says why ($p4b_bad)" ;;
   *) bad "phase-4b rejected the body but not via the contract: $p4b_bad" ;;
@@ -614,6 +626,7 @@ esac
 
 p4b_fence="$(p4b_probe "$(printf 'Authoring-Agent: claude\n\ntext\n\n```\n## Self-Review\n```\n')")"
 case "$p4b_fence" in
+  disabled*) ok "phase-4b automation is disabled here; the fenced-heading probe does not apply (rc=5)" ;;
   rc=0*) bad "phase-4b ACCEPTED a fenced ## Self-Review heading: $p4b_fence" ;;
   *) ok "phase-4b rejects a body whose Self-Review heading is inside a code fence" ;;
 esac
