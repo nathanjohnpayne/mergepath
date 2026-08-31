@@ -148,6 +148,209 @@ else
   echo "  FAIL: evaluate-and-clear must skip schedule events (CR Major on PR #213 r2)" >&2
 fi
 
+# Issue #1058: an auto-merge arm is now a one-shot base-freshness intent, not
+# permission for the label-clear path to run. The trusted reconciliation job
+# owns that event and the existing evaluate-and-clear job must stay out of it.
+pull_request_target_types=$(awk '
+  /^[[:space:]]+pull_request_target:/ {in_trigger=1; next}
+  in_trigger && /^[[:space:]]+types:/ {print; exit}
+' "$WORKFLOW")
+evaluate_if=$(awk '
+  /^  evaluate-and-clear:/ {in_job=1}
+  in_job && /^    if: \|/ {in_if=1; next}
+  in_if && /^    [^[:space:]]/ {exit}
+  in_if {print}
+' "$WORKFLOW")
+if grep -qF 'auto_merge_enabled' <<<"$pull_request_target_types" \
+   && grep -qF "github.event.action == 'auto_merge_enabled'" <<<"$evaluate_if"; then
+  pass=$((pass + 1))
+  echo "  PASS: auto_merge_enabled is routed away from evaluate-and-clear to the #1058 owner"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: pull_request_target must listen to auto_merge_enabled and evaluate-and-clear must explicitly skip it (#1058)" >&2
+fi
+
+# Issue #1058 ownership boundary. One trusted job owns every reconciliation
+# source so schedule and arm events cannot submit overlapping update requests.
+# The schedule deliberately enumerates ALL open PRs; armed-base-freshness.sh
+# makes the per-PR no-op decision authoritatively.
+armed_job=$(awk '
+  /^  armed-base-freshness:/ {in_job=1}
+  in_job && /^  [^[:space:]][^:]*:/ && $0 !~ /^  armed-base-freshness:/ {exit}
+  in_job {print}
+' "$WORKFLOW")
+armed_if=$(awk '
+  /^  armed-base-freshness:/ {in_job=1}
+  in_job && /^    if: \|/ {in_if=1; next}
+  in_if && /^    [^[:space:]]/ {exit}
+  in_if {print}
+' "$WORKFLOW")
+armed_permissions=$(awk '
+  /^  armed-base-freshness:/ {in_job=1}
+  in_job && /^    permissions:/ {in_permissions=1; next}
+  in_permissions && /^      [a-z-]+: (read|write)$/ {
+    sub(/^[[:space:]]+/, "")
+    print
+    next
+  }
+  in_permissions {exit}
+' "$WORKFLOW" | sort)
+expected_armed_permissions=$'contents: read\nissues: read\npull-requests: write\nsecurity-events: read'
+
+armed_owner_ok=1
+grep -qF "github.event_name == 'schedule'" <<<"$armed_if" || armed_owner_ok=0
+grep -qF "github.event.action == 'auto_merge_enabled'" <<<"$armed_if" || armed_owner_ok=0
+grep -qF 'group: armed-base-freshness-${{ github.repository }}' <<<"$armed_job" || armed_owner_ok=0
+grep -qF 'cancel-in-progress: false' <<<"$armed_job" || armed_owner_ok=0
+[ "$armed_permissions" = "$expected_armed_permissions" ] || armed_owner_ok=0
+grep -qF 'ref: ${{ github.event.repository.default_branch }}' <<<"$armed_job" || armed_owner_ok=0
+grep -qF 'persist-credentials: false' <<<"$armed_job" || armed_owner_ok=0
+if [ "$armed_owner_ok" -eq 1 ]; then
+  pass=$((pass + 1))
+  echo "  PASS: #1058 has one globally serialized, non-cancelling trusted-default-branch owner with minimal permissions"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: armed-base-freshness job must be trusted, repository-serialized, non-cancelling, and least-privilege (#1058)" >&2
+fi
+
+armed_targets_ok=1
+grep -qF 'EVENT_PR: ${{ github.event.pull_request.number }}' <<<"$armed_job" || armed_targets_ok=0
+grep -qF 'gh api --paginate "repos/$REPO/pulls?state=open&per_page=100"' <<<"$armed_job" || armed_targets_ok=0
+grep -qF -- "--jq '.[].number'" <<<"$armed_job" || armed_targets_ok=0
+grep -qF 'while IFS= read -r PR; do' <<<"$armed_job" || armed_targets_ok=0
+if grep -qE -- '--search[[:space:]]+[^[:space:]]*review:approved|--label[[:space:]]+needs-external-review' <<<"$armed_job"; then
+  armed_targets_ok=0
+fi
+if grep -qE '^[[:space:]]+(strategy|matrix):' <<<"$armed_job"; then
+  armed_targets_ok=0
+fi
+if [ "$armed_targets_ok" -eq 1 ]; then
+  pass=$((pass + 1))
+  echo "  PASS: arm events reconcile their PR and the schedule serially enumerates every open PR"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: #1058 event must target its PR while schedule paginates all open PRs without approval/label filtering" >&2
+fi
+
+armed_tokens_ok=1
+grep -qF 'GH_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}' <<<"$armed_job" || armed_tokens_ok=0
+grep -qF 'MERGEPATH_PROTECTIVE_TOKEN: ${{ github.token }}' <<<"$armed_job" || armed_tokens_ok=0
+grep -qF 'ACCOUNTING_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}' <<<"$armed_job" || armed_tokens_ok=0
+[ "$(grep -cF '${{ github.token }}' <<<"$armed_job" || true)" -eq 1 ] || armed_tokens_ok=0
+if grep -qF 'GH_TOKEN: ${{ github.token }}' <<<"$armed_job"; then
+  armed_tokens_ok=0
+fi
+if [ "$armed_tokens_ok" -eq 1 ]; then
+  pass=$((pass + 1))
+  echo "  PASS: #1058 uses AUTHOR_MERGE_TOKEN for reconciliation and confines github.token to protection/accounting"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: #1058 helper/update must use AUTHOR_MERGE_TOKEN; github.token is only the protective/accounting token" >&2
+fi
+
+armed_reconcile_count=$(grep -cE '^[^#]*scripts/workflow/armed-base-freshness\.sh --reconcile "\$PR" "\$REPO"' "$WORKFLOW" || true)
+armed_continue_count=$(grep -cE '^[^#]*scripts/workflow/approval-merge-continuation\.sh --armed-intent "\$PR" "\$REPO"' "$WORKFLOW" || true)
+armed_protective_function=$(awk '
+  /^[[:space:]]+protective_retract\(\) \{/ {in_function=1}
+  in_function {print}
+  in_function && /^[[:space:]]+\}/ {exit}
+' <<<"$armed_job")
+armed_missing_author_branch=$(awk '
+  /if \[ "\$author_token_available" != "true" \]; then/ {in_branch=1}
+  in_branch {print}
+  in_branch && /^[[:space:]]+continue$/ {exit}
+' <<<"$armed_job")
+armed_reconcile_case=$(awk '
+  /^[[:space:]]+case "\$reconcile_rc" in$/ {in_case=1}
+  in_case {print}
+  in_case && /^[[:space:]]+esac$/ {exit}
+' <<<"$armed_job")
+armed_reconcile_rc6_branch=$(awk '
+  /^[[:space:]]+6\)$/ {in_branch=1}
+  in_branch {print}
+  in_branch && /^[[:space:]]+;;$/ {exit}
+' <<<"$armed_reconcile_case")
+armed_reconcile_failure_branch=$(awk '
+  /^[[:space:]]+\*\)$/ {in_branch=1}
+  in_branch {print}
+  in_branch && /^[[:space:]]+;;$/ {exit}
+' <<<"$armed_reconcile_case")
+armed_continuation_case=$(awk '
+  /^[[:space:]]+case "\$continuation_rc" in$/ {in_case=1}
+  in_case {print}
+  in_case && /^[[:space:]]+esac$/ {exit}
+' <<<"$armed_job")
+armed_continuation_rc6_branch=$(awk '
+  /^[[:space:]]+6\)$/ {in_branch=1}
+  in_branch {print}
+  in_branch && /^[[:space:]]+;;$/ {exit}
+' <<<"$armed_continuation_case")
+armed_continuation_failure_branch=$(awk '
+  /^[[:space:]]+\*\)$/ {in_branch=1}
+  in_branch {print}
+  in_branch && /^[[:space:]]+;;$/ {exit}
+' <<<"$armed_continuation_case")
+armed_terminal_release_branch=$(awk '
+  /\.terminal == true and \.queueReleased == true and \.protectiveRevocation == null/ {in_branch=1}
+  in_branch {print}
+  in_branch && /^[[:space:]]+continue$/ {exit}
+' <<<"$armed_job")
+armed_calls_ok=1
+[ "$armed_reconcile_count" -eq 1 ] || armed_calls_ok=0
+[ "$armed_continue_count" -eq 1 ] || armed_calls_ok=0
+grep -qF 'MERGEPATH_PROTECTIVE_RETRACTION_DONE: "1"' <<<"$armed_job" || armed_calls_ok=0
+grep -qF 'author_token_available=false' <<<"$armed_job" || armed_calls_ok=0
+grep -qF 'GH_TOKEN="$MERGEPATH_PROTECTIVE_TOKEN"' <<<"$armed_protective_function" || armed_calls_ok=0
+grep -qF -- '--status "$pr" "$REPO"' <<<"$armed_protective_function" || armed_calls_ok=0
+grep -qF -- '--protective-revoke "$pr" "$expected_generation"' <<<"$armed_protective_function" || armed_calls_ok=0
+grep -qF 'MERGEPATH_DEFER_AUTHORIZED_ARM=0' <<<"$armed_protective_function" || armed_calls_ok=0
+grep -qF -- '--retract-unsafe-only "$pr" "$REPO"' <<<"$armed_protective_function" || armed_calls_ok=0
+revoke_line=$(grep -nF -- '--protective-revoke' <<<"$armed_protective_function" | head -1 | cut -d: -f1)
+retract_line=$(grep -nF -- '--retract-unsafe-only' <<<"$armed_protective_function" | head -1 | cut -d: -f1)
+if ! [[ "$revoke_line" =~ ^[0-9]+$ && "$retract_line" =~ ^[0-9]+$ ]] \
+   || [ "$revoke_line" -ge "$retract_line" ]; then
+  armed_calls_ok=0
+fi
+if grep -qF 'dequeuePullRequest' <<<"$armed_job"; then armed_calls_ok=0; fi
+[ "$(grep -cF 'repos/$REPO/pulls?state=open&per_page=100' <<<"$armed_job" || true)" -eq 1 ] || armed_calls_ok=0
+grep -qF 'prs=$(GH_TOKEN="$MERGEPATH_PROTECTIVE_TOKEN" with_gh_retry gh api --paginate "repos/$REPO/pulls?state=open&per_page=100"' <<<"$armed_job" || armed_calls_ok=0
+grep -qF 'protective_retract "$PR"' <<<"$armed_missing_author_branch" || armed_calls_ok=0
+grep -qE '^[[:space:]]+continue$' <<<"$armed_missing_author_branch" || armed_calls_ok=0
+grep -qF 'protective retraction completed for PR #$PR, but armed reconciliation is disabled' <<<"$armed_job" || armed_calls_ok=0
+grep -qF '4) echo "PR #$PR has no actionable base-freshness transition on this pass." ;;' <<<"$armed_job" || armed_calls_ok=0
+grep -qF '4) echo "PR #$PR has no ready armed intent; a later event or sweep will re-evaluate it." ;;' <<<"$armed_job" || armed_calls_ok=0
+grep -qF 'has an outcome-unknown native-arm retraction' <<<"$armed_reconcile_rc6_branch" || armed_calls_ok=0
+grep -qF 'had_infra_error=1' <<<"$armed_reconcile_rc6_branch" || armed_calls_ok=0
+grep -qE '^[[:space:]]+continue$' <<<"$armed_reconcile_rc6_branch" || armed_calls_ok=0
+if grep -qF 'protective_retract' <<<"$armed_reconcile_rc6_branch" \
+   || grep -qF -- '--armed-intent' <<<"$armed_reconcile_rc6_branch"; then
+  armed_calls_ok=0
+fi
+grep -qF 'echo "::error::Armed base-freshness reconciliation failed rc=$reconcile_rc on PR #$PR."' <<<"$armed_reconcile_failure_branch" || armed_calls_ok=0
+grep -qF 'protective_retract "$PR" "$reconcile_generation"' <<<"$armed_reconcile_failure_branch" || armed_calls_ok=0
+grep -qE '^[[:space:]]+continue$' <<<"$armed_reconcile_failure_branch" || armed_calls_ok=0
+grep -qF 'outcome-unknown native-arm cleanup during armed continuation' <<<"$armed_continuation_rc6_branch" || armed_calls_ok=0
+grep -qF 'had_infra_error=1' <<<"$armed_continuation_rc6_branch" || armed_calls_ok=0
+if grep -qF 'protective_retract' <<<"$armed_continuation_rc6_branch"; then
+  armed_calls_ok=0
+fi
+grep -qF 'echo "::error::Armed-intent continuation failed rc=$continuation_rc on PR #$PR."' <<<"$armed_continuation_failure_branch" || armed_calls_ok=0
+grep -qF 'protective_retract "$PR" "$reconcile_generation"' <<<"$armed_continuation_failure_branch" || armed_calls_ok=0
+grep -qF 'protective_retract "$PR" "$reconcile_generation"' <<<"$armed_terminal_release_branch" || armed_calls_ok=0
+grep -qF 'no later cleanup mutation was attempted' <<<"$armed_terminal_release_branch" || armed_calls_ok=0
+grep -qE '^[[:space:]]+continue$' <<<"$armed_terminal_release_branch" || armed_calls_ok=0
+grep -qF 'exit "$had_infra_error"' <<<"$armed_job" || armed_calls_ok=0
+if grep -qE '^[^#]*(gh pr (merge|update-branch)|enablePullRequestAutoMerge|mergePullRequest|/update-branch)' <<<"$armed_job"; then
+  armed_calls_ok=0
+fi
+if [ "$armed_calls_ok" -eq 1 ]; then
+  pass=$((pass + 1))
+  echo "  PASS: #1058 owner isolates rc6, revokes exact generations before native cleanup, and leaves failed-group ejection to GitHub"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: #1058 owner must stop rc6, bind fallback revocation to the captured generation, avoid PR-ID-only dequeue, and contain no inline update/merge" >&2
+fi
+
 # CR Major on PR #213 r2: sweep must capture `gh pr list` exit
 # status separately, not via process substitution into mapfile (which
 # swallows the producer's exit code, silently turning a gh failure
@@ -225,15 +428,18 @@ scheduled_continuation_block=$(awk '
   in_block {print}
 ' "$WORKFLOW")
 clear_block_protects_before_delete() {
-  local block="$1" protect_line failure_line delete_line
+  local block="$1" protect_line defer_line failure_line delete_line
   protect_line=$(grep -nF -- '--retract-unsafe-only "$PR" "$REPO"' <<<"$block" | head -1 | cut -d: -f1 || true)
+  defer_line=$(grep -nF 'if [ "$protective_rc" -eq 5 ]; then' <<<"$block" | head -1 | cut -d: -f1 || true)
   failure_line=$(grep -nF 'if [ "$protective_rc" -ne 0 ]; then' <<<"$block" | head -1 | cut -d: -f1 || true)
   delete_line=$(grep -nF 'del_out=$(gh api "repos/$REPO/issues/$PR/labels/needs-external-review" -X DELETE' <<<"$block" | head -1 | cut -d: -f1 || true)
   grep -Fq 'WORKFLOW_TOKEN: ${{ github.token }}' <<<"$block" \
     && grep -Fq 'GH_TOKEN: ${{ secrets.CI_ACTOR_TOKEN || secrets.REVIEWER_ASSIGNMENT_TOKEN }}' <<<"$block" \
-    && grep -Fq 'GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh' <<<"$block" \
-    && [ -n "$protect_line" ] && [ -n "$failure_line" ] && [ -n "$delete_line" ] \
-    && [ "$protect_line" -lt "$failure_line" ] \
+    && grep -Fq 'GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_DEFER_AUTHORIZED_ARM=1' <<<"$block" \
+    && grep -Fq 'leaving needs-external-review in place until the #1058 freshness owner captures it' <<<"$block" \
+    && [ -n "$protect_line" ] && [ -n "$defer_line" ] && [ -n "$failure_line" ] && [ -n "$delete_line" ] \
+    && [ "$protect_line" -lt "$defer_line" ] \
+    && [ "$defer_line" -lt "$failure_line" ] \
     && [ "$failure_line" -lt "$delete_line" ] \
     && grep -Fq 'had_infra_error=1' <<<"$block"
 }
@@ -375,6 +581,20 @@ for clear_case in event scheduled; do
     sed 's/^/        /' "$clear_harness_dir/run.out" >&2
     clear_execution_ok=0
   fi
+
+  set +e
+  run_clear_harness "$clear_script" "$clear_input" 5
+  clear_defer_rc=$?
+  set -e
+  if [ "$clear_defer_rc" -ne 0 ] \
+     || ! grep -Fxq 'protect:workflow-token' "$clear_harness_dir/calls.log" \
+     || grep -Eq '^(delete|comment):' "$clear_harness_dir/calls.log" \
+     || [ "$(cat "$clear_harness_dir/label-state")" != present ] \
+     || ! grep -Fxq 'HAD_INFRA_ERROR=0' "$clear_harness_dir/github-env"; then
+    echo "  INFO: $clear_case clear authorized-arm defer fixture rc=$clear_defer_rc" >&2
+    sed 's/^/        /' "$clear_harness_dir/run.out" >&2
+    clear_execution_ok=0
+  fi
 done
 
 if [ "$clear_execution_ok" -eq 1 ]; then
@@ -388,9 +608,11 @@ rm -rf "$clear_harness_dir"
 
 event_protect_line=$(grep -nF -- '--retract-unsafe-only "$PR" "$REPO"' <<<"$event_continuation_block" | head -1 | cut -d: -f1 || true)
 event_continue_line=$(grep -nF 'MERGEPATH_PROTECTIVE_RETRACTION_DONE=1' <<<"$event_continuation_block" | head -1 | cut -d: -f1 || true)
+event_defer_line=$(grep -nF 'if [ "$protective_rc" -eq 5 ]; then' <<<"$event_continuation_block" | head -1 | cut -d: -f1 || true)
 event_no_author_line=$(grep -nF '[ -z "${AUTHOR_TOKEN:-}" ]' <<<"$event_continuation_block" | head -1 | cut -d: -f1 || true)
 scheduled_protect_line=$(grep -nF -- '--retract-unsafe-only "$PR" "$REPO"' <<<"$scheduled_continuation_block" | head -1 | cut -d: -f1 || true)
 scheduled_continue_line=$(grep -nF 'MERGEPATH_PROTECTIVE_RETRACTION_DONE=1' <<<"$scheduled_continuation_block" | head -1 | cut -d: -f1 || true)
+scheduled_defer_line=$(grep -nF 'if [ "$protective_rc" -eq 5 ]; then' <<<"$scheduled_continuation_block" | head -1 | cut -d: -f1 || true)
 scheduled_no_author_line=$(grep -nF '[ -z "${AUTHOR_TOKEN:-}" ]' <<<"$scheduled_continuation_block" | head -1 | cut -d: -f1 || true)
 if grep -qF 'echo "CONTINUATION_INFRA_ERROR=$continuation_infra_error" >> "$GITHUB_ENV"' <<<"$event_continuation_block" \
    && grep -qF 'echo "CONTINUATION_INFRA_ERROR_PRS=$(echo $continuation_failing_prs)" >> "$GITHUB_ENV"' <<<"$event_continuation_block" \
@@ -398,12 +620,14 @@ if grep -qF 'echo "CONTINUATION_INFRA_ERROR=$continuation_infra_error" >> "$GITH
    && grep -qF "APPROVAL_PROTECTIVE_RETRACTION_V2" <<<"$event_continuation_block" \
    && grep -qF 'AUTHOR_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}' <<<"$event_continuation_block" \
    && grep -qF 'WORKFLOW_TOKEN: ${{ github.token }}' <<<"$event_continuation_block" \
-   && grep -qF 'GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh' <<<"$event_continuation_block" \
+   && grep -qF 'GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_DEFER_AUTHORIZED_ARM=1' <<<"$event_continuation_block" \
+   && grep -qF 'the #1058 freshness owner will continue it' <<<"$event_continuation_block" \
    && grep -qF 'elif [ "$protective_rc" -eq 0 ]; then' <<<"$event_continuation_block" \
    && grep -qF 'GH_TOKEN="$AUTHOR_TOKEN" MERGEPATH_PROTECTIVE_TOKEN="$WORKFLOW_TOKEN"' <<<"$event_continuation_block" \
    && grep -qF 'MERGEPATH_PROTECTIVE_RETRACTION_DONE=1' <<<"$event_continuation_block" \
-   && [ -n "$event_protect_line" ] && [ -n "$event_no_author_line" ] && [ -n "$event_continue_line" ] \
-   && [ "$event_protect_line" -lt "$event_no_author_line" ] \
+   && [ -n "$event_protect_line" ] && [ -n "$event_defer_line" ] && [ -n "$event_no_author_line" ] && [ -n "$event_continue_line" ] \
+   && [ "$event_protect_line" -lt "$event_defer_line" ] \
+   && [ "$event_defer_line" -lt "$event_no_author_line" ] \
    && [ "$event_no_author_line" -lt "$event_continue_line" ] \
    && grep -qF 'echo "CONTINUATION_INFRA_ERROR=$continuation_infra_error" >> "$GITHUB_ENV"' <<<"$scheduled_continuation_block" \
    && grep -qF 'echo "CONTINUATION_INFRA_ERROR_PRS=$(echo $continuation_failing_prs)" >> "$GITHUB_ENV"' <<<"$scheduled_continuation_block" \
@@ -411,12 +635,14 @@ if grep -qF 'echo "CONTINUATION_INFRA_ERROR=$continuation_infra_error" >> "$GITH
    && grep -qF "APPROVAL_PROTECTIVE_RETRACTION_V2" <<<"$scheduled_continuation_block" \
    && grep -qF 'AUTHOR_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}' <<<"$scheduled_continuation_block" \
    && grep -qF 'WORKFLOW_TOKEN: ${{ github.token }}' <<<"$scheduled_continuation_block" \
-   && grep -qF 'GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh' <<<"$scheduled_continuation_block" \
+   && grep -qF 'GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_DEFER_AUTHORIZED_ARM=1' <<<"$scheduled_continuation_block" \
+   && grep -qF 'the #1058 freshness owner will continue it' <<<"$scheduled_continuation_block" \
    && grep -qF 'elif [ "$protective_rc" -eq 0 ]; then' <<<"$scheduled_continuation_block" \
    && grep -qF 'GH_TOKEN="$AUTHOR_TOKEN" MERGEPATH_PROTECTIVE_TOKEN="$WORKFLOW_TOKEN"' <<<"$scheduled_continuation_block" \
    && grep -qF 'MERGEPATH_PROTECTIVE_RETRACTION_DONE=1' <<<"$scheduled_continuation_block" \
-   && [ -n "$scheduled_protect_line" ] && [ -n "$scheduled_no_author_line" ] && [ -n "$scheduled_continue_line" ] \
-   && [ "$scheduled_protect_line" -lt "$scheduled_no_author_line" ] \
+   && [ -n "$scheduled_protect_line" ] && [ -n "$scheduled_defer_line" ] && [ -n "$scheduled_no_author_line" ] && [ -n "$scheduled_continue_line" ] \
+   && [ "$scheduled_protect_line" -lt "$scheduled_defer_line" ] \
+   && [ "$scheduled_defer_line" -lt "$scheduled_no_author_line" ] \
    && [ "$scheduled_no_author_line" -lt "$scheduled_continue_line" ]; then
   pass=$((pass + 1))
   echo "  PASS: both approval-continuation loops protect with github.token before author-token continuation and export a dedicated failure channel"

@@ -253,9 +253,9 @@ The catalog has two parts mirroring the corpus: **Part R** (the review pipeline:
 
 ### Auto-merge and Dependabot
 
-**R-106.** Non-Dependabot unattended merging is disabled pending #1058's merge-group boundary; Agent Review never arms, enqueues, or merges those PRs. ● — REVIEW_POLICY.md § Agent prohibitions
+**R-106.** On a canary-qualified organization-owned target, a same-repository non-Dependabot native arm delegates only to the trusted armed-base-freshness owner, which durably claims and confirms retraction and may issue one GraphQL enqueue pinned to the exact unchanged head; there is no update or direct-merge fallback. ● — REVIEW_POLICY.md § Agent prohibitions
 
-**R-107.** `AUTHOR_MERGE_TOKEN` may authenticate privileged readiness evaluation, but it does not authorize a non-Dependabot merge mutation; ordinary one-shot author merge remains the path. ● — REVIEW_POLICY.md § Agent prohibitions
+**R-107.** `AUTHOR_MERGE_TOKEN` authorizes a non-Dependabot enqueue only through a governing-author native arm, a compatible singleton queue, the required merge-group bridge, and the durable one-shot claim contract; missing, unusable, or wrong-identity author credentials leave workflow-token protective retraction active, while ineligible and unarmed readiness remains non-merging. ● — REVIEW_POLICY.md § Agent prohibitions
 
 **R-108.** Reviewer tokens are never used for merges. ● — REVIEW_POLICY.md § Phase 4a
 
@@ -263,7 +263,7 @@ The catalog has two parts mirroring the corpus: **Part R** (the review pipeline:
 
 **R-110.** Every approval-readiness evaluation requires an existing non-author latest-state approval; a push with no approval never becomes ready, and no evaluation creates a durable arm. ● — REVIEW_POLICY.md § Phase 4a
 
-**R-111.** Every readiness gate re-applies on the new HEAD and governing base, and every exit performs workflow-token arm cleanup; ambiguous cleanup fails closed. ● — REVIEW_POLICY.md § Phase 4a
+**R-111.** Pull-request-head gates prepare an exact-head queue admission, while successful required bridge evaluation on the one-entry synthetic merge group is the irrevocable authorization point; before it, a hold or protective revocation fails the required group check and GitHub ejects the entry without a cross-generation dequeue mutation, and after it cancellation is best effort. ● — REVIEW_POLICY.md § Phase 4a
 
 **R-112.** Rate-limit protection is never derived from label events; it uses the intrinsic threshold and protected-path computation on the live head. ● — REVIEW_POLICY.md § Phase 2.5
 

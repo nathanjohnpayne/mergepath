@@ -60,6 +60,7 @@
       "scripts/self-approval-detector.cjs",
       "scripts/render-self-approval-bootstrap.cjs",
       "scripts/workflow/approval-independence-check.sh",
+      "scripts/workflow/armed-base-freshness.sh",
       "scripts/workflow/approval-merge-continuation.sh",
       "scripts/lib/gh-api-array.sh",
       "scripts/lib/reviewers-helpers.sh",

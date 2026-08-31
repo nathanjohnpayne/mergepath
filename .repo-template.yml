@@ -10,6 +10,8 @@
 # Used by check_spec_test_alignment when the default filename search
 # wouldn't find the test.
 spec_test_map:
+  armed_base_freshness:
+    - tests/test_approval_merge_continuation.sh
   coderabbit_phase_25_invocation:
     - tests/test_coderabbit_should_invoke.sh
   mergepath_playground:

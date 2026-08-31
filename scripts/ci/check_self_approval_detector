@@ -244,7 +244,33 @@ for required_fragment in \
   'SHARED_AUTHOR_DISARM_REQUIRED_V1' \
   'GH_TOKEN: ${{ github.token }}' \
   'AUTHOR_IDENTITY: ${{ needs.triage.outputs.author_identity }}' \
-  '--json author,autoMergeRequest,url,headRefOid,baseRefName,baseRefOid' \
+  '--json state,isDraft,author,autoMergeRequest,url,headRefOid,baseRefName,baseRefOid,isCrossRepository' \
+  'gh api --paginate' \
+  '"repos/$REPO/issues/$PR_NUMBER/labels?per_page=100"' \
+  '(add // []) as $labels' \
+  'select(all($labels[]?; .name | type == "string" and length > 0))' \
+  'authorized_enabler=$(jq -r' \
+  '.autoMergeRequest.enabledBy.login // ""' \
+  'blocking_arm_labels=$(jq' \
+  '.name == "human-hold"' \
+  '.name == "needs-human-review"' \
+  '.name == "policy-violation"' \
+  '&& [ "$native_author" = "$AUTHOR_IDENTITY" ]' \
+  '&& [ "$(jq -r '\''.isCrossRepository'\'' <<<"$pr_state")" = "false" ]' \
+  '&& [ "$authorized_enabler" = "$AUTHOR_IDENTITY" ]' \
+  'deferred intact to the #1058 armed base-freshness owner' \
+  'pre_disable=$(gh pr view' \
+  'arm_signature_filter=' \
+  'author: .author.login,' \
+  'isCrossRepository,' \
+  'enabledAt: .autoMergeRequest.enabledAt,' \
+  'enabledBy: .autoMergeRequest.enabledBy.login,' \
+  'mergeMethod: .autoMergeRequest.mergeMethod,' \
+  'commitHeadline: .autoMergeRequest.commitHeadline,' \
+  'commitBody: .autoMergeRequest.commitBody' \
+  '[ "$pre_disable_signature" != "$initial_arm_signature" ]' \
+  'leaving the fresh arm untouched for a new owner pass' \
+  'readback=$(gh pr view' \
   'EVENT_HEAD: ${{ github.event.pull_request.head.sha }}' \
   'EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}' \
   '--disable-auto' \
@@ -257,6 +283,56 @@ for required_fragment in \
     exit 1
   fi
 done
+retraction_pr_json='--json state,isDraft,author,autoMergeRequest,url,headRefOid,baseRefName,baseRefOid,isCrossRepository'
+if [ "$(grep -cF -- "$retraction_pr_json" <<<"$shared_author_retraction" || true)" -ne 3 ]; then
+  echo "check_self_approval_detector: shared-author retraction must read the full arm tuple before eligibility, immediately before disable, and after disable" >&2
+  exit 1
+fi
+retraction_signature_filter=$(awk '
+  /arm_signature_filter=/ {in_filter=1}
+  in_filter {print}
+  in_filter && /^[[:space:]]+}\047$/ {exit}
+' <<<"$shared_author_retraction")
+for required_tuple_fragment in \
+  "arm_signature_filter='{" \
+  'state,' \
+  'isDraft,' \
+  'author: .author.login,' \
+  'isCrossRepository,' \
+  'url,' \
+  'headRefOid,' \
+  'baseRefName,' \
+  'baseRefOid,' \
+  'enabledAt: .autoMergeRequest.enabledAt,' \
+  'enabledBy: .autoMergeRequest.enabledBy.login,' \
+  'mergeMethod: .autoMergeRequest.mergeMethod,' \
+  'commitHeadline: .autoMergeRequest.commitHeadline,' \
+  'commitBody: .autoMergeRequest.commitBody'; do
+  if ! grep -qF -- "$required_tuple_fragment" <<<"$retraction_signature_filter"; then
+    echo "check_self_approval_detector: the retraction bracket must bind the full arm tuple ($required_tuple_fragment)" >&2
+    exit 1
+  fi
+done
+retraction_labels_line=$(grep -nF '"repos/$REPO/issues/$PR_NUMBER/labels?per_page=100"' <<<"$shared_author_retraction" | head -1 | cut -d: -f1 || true)
+retraction_author_gate_line=$(grep -nF '&& [ "$native_author" = "$AUTHOR_IDENTITY" ]' <<<"$shared_author_retraction" | head -1 | cut -d: -f1 || true)
+retraction_pre_disable_line=$(grep -nF 'pre_disable=$(gh pr view' <<<"$shared_author_retraction" | head -1 | cut -d: -f1 || true)
+retraction_signature_line=$(grep -nF '[ "$pre_disable_signature" != "$initial_arm_signature" ]' <<<"$shared_author_retraction" | head -1 | cut -d: -f1 || true)
+retraction_disable_line=$(grep -nF 'gh pr merge "$pr_url" --repo "$REPO" --disable-auto' <<<"$shared_author_retraction" | head -1 | cut -d: -f1 || true)
+retraction_readback_line=$(grep -nF 'readback=$(gh pr view' <<<"$shared_author_retraction" | head -1 | cut -d: -f1 || true)
+if [ -z "$retraction_labels_line" ] \
+  || [ -z "$retraction_author_gate_line" ] \
+  || [ -z "$retraction_pre_disable_line" ] \
+  || [ -z "$retraction_signature_line" ] \
+  || [ -z "$retraction_disable_line" ] \
+  || [ -z "$retraction_readback_line" ] \
+  || [ "$retraction_labels_line" -ge "$retraction_author_gate_line" ] \
+  || [ "$retraction_author_gate_line" -ge "$retraction_pre_disable_line" ] \
+  || [ "$retraction_pre_disable_line" -ge "$retraction_signature_line" ] \
+  || [ "$retraction_signature_line" -ge "$retraction_disable_line" ] \
+  || [ "$retraction_disable_line" -ge "$retraction_readback_line" ]; then
+  echo "check_self_approval_detector: complete labels and the full arm tuple must fence disable-only retraction in order" >&2
+  exit 1
+fi
 if grep -qF -- '--match-head-commit' <<<"$shared_author_retraction"; then
   echo "check_self_approval_detector: disable-only retraction must not advertise an ineffective head precondition" >&2
   exit 1

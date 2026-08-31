@@ -1,0 +1,68 @@
+name: Merge Group Required Checks
+
+on:
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  issues: read
+  pull-requests: read
+  security-events: read
+  statuses: read
+
+jobs:
+  authorize:
+    name: Merge group required-check authorization
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the exact trusted base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.merge_group.base_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Re-evaluate the released PR and singleton queue entry
+        env:
+          GH_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}
+          REPO: ${{ github.repository }}
+          GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          scripts/workflow/merge-group-required-checks.sh \
+            --repo "$REPO" \
+            --head-sha "$GROUP_HEAD_SHA" \
+            --head-ref "$GROUP_HEAD_REF" \
+            --base-sha "$GROUP_BASE_SHA" \
+            --base-ref "$GROUP_BASE_REF" \
+            --default-branch "$DEFAULT_BRANCH"
+
+  required-contexts:
+    name: ${{ matrix.context_name }}
+    if: ${{ always() }}
+    needs: [authorize]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        context_name:
+          - Label Gate
+          - Self-Review Required
+          - CodeRabbit unresolved blocking findings
+          - Codex P1 unresolved threads
+          - Merge clearance gate
+    steps:
+      - name: Publish bridge verdict
+        env:
+          BRIDGE_RESULT: ${{ needs.authorize.result }}
+        run: |
+          [ "$BRIDGE_RESULT" = "success" ] || {
+            echo "Merge-group authorization did not clear: $BRIDGE_RESULT" >&2
+            exit 1
+          }

@@ -822,15 +822,53 @@ shared_author_retraction_block=$(awk '
   in_block && /- name:/ && $0 !~ /- name: Retract durable auto-merge/ {exit}
   in_block {print}
 ' "$agent_review_workflow")
-retraction_no_arm_line=$(grep -nF '.autoMergeRequest == null' <<<"$shared_author_retraction_block" | head -1 | cut -d: -f1)
-retraction_identity_line=$(grep -nF 'if [ -z "${AUTHOR_IDENTITY:-}" ]; then' <<<"$shared_author_retraction_block" | head -1 | cut -d: -f1)
+retraction_pr_json='--json state,isDraft,author,autoMergeRequest,url,headRefOid,baseRefName,baseRefOid,isCrossRepository'
+retraction_pr_read_count=$(grep -cF -- "$retraction_pr_json" <<<"$shared_author_retraction_block" || true)
+retraction_signature_filter=$(awk '
+  /arm_signature_filter=/ {in_filter=1}
+  in_filter {print}
+  in_filter && /^[[:space:]]+}\047$/ {exit}
+' <<<"$shared_author_retraction_block")
+retraction_labels_line=$(grep -nF '"repos/$REPO/issues/$PR_NUMBER/labels?per_page=100"' <<<"$shared_author_retraction_block" | head -1 | cut -d: -f1 || true)
+retraction_author_gate_line=$(grep -nF '&& [ "$native_author" = "$AUTHOR_IDENTITY" ]' <<<"$shared_author_retraction_block" | head -1 | cut -d: -f1 || true)
+retraction_pre_disable_line=$(grep -nF 'pre_disable=$(gh pr view' <<<"$shared_author_retraction_block" | head -1 | cut -d: -f1 || true)
+retraction_signature_line=$(grep -nF '[ "$pre_disable_signature" != "$initial_arm_signature" ]' <<<"$shared_author_retraction_block" | head -1 | cut -d: -f1 || true)
+retraction_disable_line=$(grep -nF 'gh pr merge "$pr_url" --repo "$REPO" --disable-auto' <<<"$shared_author_retraction_block" | head -1 | cut -d: -f1 || true)
+retraction_readback_line=$(grep -nF 'readback=$(gh pr view' <<<"$shared_author_retraction_block" | head -1 | cut -d: -f1 || true)
 if grep -Fq 'if: ${{ always() }}' <<<"$shared_author_retraction_block" \
   && grep -Fq 'id: retract_shared_author' <<<"$shared_author_retraction_block" \
   && grep -Fq 'SHARED_AUTHOR_DISARM_REQUIRED_V1' <<<"$shared_author_retraction_block" \
   && grep -Fq 'GH_TOKEN: ${{ github.token }}' <<<"$shared_author_retraction_block" \
   && grep -Fq 'AUTHOR_IDENTITY: ${{ needs.triage.outputs.author_identity }}' <<<"$shared_author_retraction_block" \
   && ! grep -Fq 'AUTHOR_MERGE_TOKEN' <<<"$shared_author_retraction_block" \
-  && grep -Fq -- '--json author,autoMergeRequest,url' <<<"$shared_author_retraction_block" \
+  && [ "$retraction_pr_read_count" -eq 3 ] \
+  && grep -Fq 'if ! raw_labels=$(gh api --paginate' <<<"$shared_author_retraction_block" \
+  && grep -Fq '(add // []) as $labels' <<<"$shared_author_retraction_block" \
+  && grep -Fq 'select(all($labels[]?; .name | type == "string" and length > 0))' <<<"$shared_author_retraction_block" \
+  && grep -Fq 'authorized_enabler=$(jq -r' <<<"$shared_author_retraction_block" \
+  && grep -Fq '.autoMergeRequest.enabledBy.login // ""' <<<"$shared_author_retraction_block" \
+  && grep -Fq 'blocking_arm_labels=$(jq' <<<"$shared_author_retraction_block" \
+  && grep -Fq '.name == "human-hold"' <<<"$shared_author_retraction_block" \
+  && grep -Fq '.name == "needs-human-review"' <<<"$shared_author_retraction_block" \
+  && grep -Fq '.name == "policy-violation"' <<<"$shared_author_retraction_block" \
+  && grep -Fq '&& [ "$(jq -r '\''.isCrossRepository'\'' <<<"$pr_state")" = "false" ]' <<<"$shared_author_retraction_block" \
+  && grep -Fq '&& [ "$authorized_enabler" = "$AUTHOR_IDENTITY" ]' <<<"$shared_author_retraction_block" \
+  && grep -Fq 'deferred intact to the #1058 armed base-freshness owner' <<<"$shared_author_retraction_block" \
+  && grep -Fq "arm_signature_filter='{" <<<"$retraction_signature_filter" \
+  && grep -Fq 'state,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'isDraft,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'author: .author.login,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'isCrossRepository,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'url,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'headRefOid,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'baseRefName,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'baseRefOid,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'enabledAt: .autoMergeRequest.enabledAt,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'enabledBy: .autoMergeRequest.enabledBy.login,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'mergeMethod: .autoMergeRequest.mergeMethod,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'commitHeadline: .autoMergeRequest.commitHeadline,' <<<"$retraction_signature_filter" \
+  && grep -Fq 'commitBody: .autoMergeRequest.commitBody' <<<"$retraction_signature_filter" \
+  && grep -Fq 'leaving the fresh arm untouched for a new owner pass' <<<"$shared_author_retraction_block" \
   && grep -Fq -- '--disable-auto' <<<"$shared_author_retraction_block" \
   && ! grep -Eq -- '--(auto|merge|rebase|squash)([[:space:]]|$)' <<<"$shared_author_retraction_block" \
   && grep -Fq 'Durable auto-merge retraction did not persist.' <<<"$shared_author_retraction_block" \
@@ -838,14 +876,22 @@ if grep -Fq 'if: ${{ always() }}' <<<"$shared_author_retraction_block" \
   && grep -Fq 'auto_arm_allowed=true' <<<"$shared_author_retraction_block" \
   && grep -Fq 'retracting the existing unclassified auto-merge request fail closed' <<<"$shared_author_retraction_block" \
   && ! grep -Fq 'approval-merge-continuation.sh' <<<"$shared_author_retraction_block" \
-  && [ -n "$retraction_no_arm_line" ] \
-  && [ -n "$retraction_identity_line" ] \
-  && [ "$retraction_no_arm_line" -lt "$retraction_identity_line" ]; then
+  && [ -n "$retraction_labels_line" ] \
+  && [ -n "$retraction_author_gate_line" ] \
+  && [ -n "$retraction_pre_disable_line" ] \
+  && [ -n "$retraction_signature_line" ] \
+  && [ -n "$retraction_disable_line" ] \
+  && [ -n "$retraction_readback_line" ] \
+  && [ "$retraction_labels_line" -lt "$retraction_author_gate_line" ] \
+  && [ "$retraction_author_gate_line" -lt "$retraction_pre_disable_line" ] \
+  && [ "$retraction_pre_disable_line" -lt "$retraction_signature_line" ] \
+  && [ "$retraction_signature_line" -lt "$retraction_disable_line" ] \
+  && [ "$retraction_disable_line" -lt "$retraction_readback_line" ]; then
   pass=$((pass + 1))
-  echo "  PASS: approval invalidation uses an atomic workflow-token retraction that is optional-token and first-rollout safe (#1094)"
+  echo "  PASS: approval invalidation paginates labels, preserves only eligible same-repo author arms, and brackets full-tuple retraction (#1094)"
 else
   fail=$((fail + 1))
-  echo "  FAIL: block-self-approval must read arm state first, avoid AUTHOR_MERGE_TOKEN/helper skew, and only disable + verify shared-author auto-merge (#1094)" >&2
+  echo "  FAIL: block-self-approval must paginate labels, enforce same-repo/author eligibility, and bracket disable-only cleanup with the full arm tuple (#1094)" >&2
 fi
 
 if grep -Fq "AUTHOR_MERGE_TOKEN resolves to" "$agent_review_workflow"; then
@@ -1050,9 +1096,11 @@ if grep -Fq 'ref: ${{ github.event.repository.default_branch }}' <<<"$auto_merge
   && grep -Fq 'APPROVAL_PROTECTIVE_RETRACTION_V2' <<<"$auto_merge_job_block" \
   && grep -Fq 'AUTHOR_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}' <<<"$auto_merge_job_block" \
   && grep -Fq 'WORKFLOW_TOKEN: ${{ github.token }}' <<<"$auto_merge_job_block" \
-  && grep -Fq 'GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh' <<<"$auto_merge_job_block" \
+  && grep -Fq 'GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_DEFER_AUTHORIZED_ARM=1' <<<"$auto_merge_job_block" \
   && grep -Fq 'MERGEPATH_PROTECTIVE_TOKEN="$WORKFLOW_TOKEN"' <<<"$auto_merge_job_block" \
   && grep -Fq 'if [ "$protective_rc" -eq 0 ]; then' <<<"$auto_merge_job_block" \
+  && grep -Fq 'elif [ "$protective_rc" -eq 5 ]; then' <<<"$auto_merge_job_block" \
+  && grep -Fq 'the #1058 freshness owner will continue it' <<<"$auto_merge_job_block" \
   && [ -n "$immediate_protect_line" ] && [ -n "$immediate_continue_line" ] \
   && [ "$immediate_protect_line" -lt "$immediate_continue_line" ] \
   && grep -Fq 'approval-merge-continuation.sh "$PR_NUMBER" "$REPO"' <<<"$auto_merge_job_block" \
@@ -1430,6 +1478,71 @@ else
   echo "  FAIL: Dependabot auto-merge must call the configured check gate, wait for success, and bind merges to the checked HEAD" >&2
   fail=$((fail + 1))
 fi
+continuation_script="scripts/workflow/approval-merge-continuation.sh"
+continuation_cli_merge_calls=$(grep -Ec '^[[:space:]]*(if ! )?gh pr merge ' "$continuation_script" || true)
+continuation_disable_only_calls=$(grep -Ec '^[[:space:]]*(if ! )?gh pr merge .*--disable-auto' "$continuation_script" || true)
+continuation_rest_merge_calls=$(grep -cF '"repos/$REPO/pulls/$PR_NUMBER/merge" -X PUT' "$continuation_script" || true)
+continuation_enqueue_mutations=$(grep -Fc 'enqueuePullRequest(input:{pullRequestId:$pullRequestId,expectedHeadOid:$expectedHeadOid,jump:false,clientMutationId:$clientMutationId})' "$continuation_script" || true)
+continuation_enqueue_calls=$(grep -Fc 'enqueue_out=$(gh api graphql -f query="$mutation"' "$continuation_script" || true)
+continuation_queue_reader=$(awk '
+  /^read_live_merge_queue\(\) \{/ {in_function=1}
+  in_function {print}
+  in_function && /^}/ {exit}
+' "$continuation_script")
+continuation_full_queue_reader_ok=1
+grep -Fq 'entries(first:100,after:$after)' <<<"$continuation_queue_reader" || continuation_full_queue_reader_ok=0
+grep -Fq '.mergeQueue.entries.totalCount' <<<"$continuation_queue_reader" || continuation_full_queue_reader_ok=0
+grep -Fq '.mergeQueue.entries.pageInfo.hasNextPage' <<<"$continuation_queue_reader" || continuation_full_queue_reader_ok=0
+grep -Fq 'jq '\''[.[].id] | unique | length'\''' <<<"$continuation_queue_reader" || continuation_full_queue_reader_ok=0
+grep -Fq '.mergeQueue.entries.nodes = $nodes' <<<"$continuation_queue_reader" || continuation_full_queue_reader_ok=0
+
+continuation_live_topology_line=$(grep -nF 'live_topology=$(mergepath_merge_queue_read_topology "$REPO" "$base_ref")' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_live_validate_line=$(grep -nF 'mergepath_merge_queue_validate_topology "$live_topology"' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_claim_line=$(grep -nF 'bash "$ARMED_INTENT_HELPER" --claim-queue' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_claimed_topology_line=$(grep -nF 'claimed_topology=$(mergepath_merge_queue_read_topology "$REPO" "$base_ref")' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_claimed_validate_line=$(grep -nF 'mergepath_merge_queue_validate_topology "$claimed_topology"' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_enqueue_line=$(grep -nF 'enqueue_out=$(gh api graphql -f query="$mutation"' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_released_pr_line=$(grep -nF 'released_snapshot=$(read_pr)' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_released_base_line=$(grep -nF 'released_base_sha=$(read_live_base_sha "$base_ref")' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_released_queue_line=$(grep -nF 'released_queue=$(read_live_merge_queue "$base_ref")' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_released_pr_node_line=$(grep -nF 'released_queue_pr=$(read_queue_pr_node)' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_released_topology_line=$(grep -nF 'released_topology=$(mergepath_merge_queue_read_topology "$REPO" "$base_ref")' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_released_validate_line=$(grep -nF 'mergepath_merge_queue_validate_topology "$released_topology"' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_release_line=$(grep -nF 'bash "$ARMED_INTENT_HELPER" --release-queue' "$continuation_script" | head -1 | cut -d: -f1 || true)
+continuation_fence_order_ok=1
+for required_line in \
+  "$continuation_live_topology_line" \
+  "$continuation_live_validate_line" \
+  "$continuation_claim_line" \
+  "$continuation_claimed_topology_line" \
+  "$continuation_claimed_validate_line" \
+  "$continuation_enqueue_line" \
+  "$continuation_released_pr_line" \
+  "$continuation_released_base_line" \
+  "$continuation_released_queue_line" \
+  "$continuation_released_pr_node_line" \
+  "$continuation_released_topology_line" \
+  "$continuation_released_validate_line" \
+  "$continuation_release_line"; do
+  [ -n "$required_line" ] || continuation_fence_order_ok=0
+done
+if [ "$continuation_fence_order_ok" -eq 1 ]; then
+  [ "$continuation_live_topology_line" -lt "$continuation_live_validate_line" ] || continuation_fence_order_ok=0
+  [ "$continuation_live_validate_line" -lt "$continuation_claim_line" ] || continuation_fence_order_ok=0
+  [ "$continuation_claim_line" -lt "$continuation_claimed_topology_line" ] || continuation_fence_order_ok=0
+  [ "$continuation_claimed_topology_line" -lt "$continuation_claimed_validate_line" ] || continuation_fence_order_ok=0
+  [ "$continuation_claimed_validate_line" -lt "$continuation_enqueue_line" ] || continuation_fence_order_ok=0
+  for post_enqueue_line in \
+    "$continuation_released_pr_line" \
+    "$continuation_released_base_line" \
+    "$continuation_released_queue_line" \
+    "$continuation_released_pr_node_line" \
+    "$continuation_released_topology_line" \
+    "$continuation_released_validate_line"; do
+    [ "$continuation_enqueue_line" -lt "$post_enqueue_line" ] || continuation_fence_order_ok=0
+    [ "$post_enqueue_line" -lt "$continuation_release_line" ] || continuation_fence_order_ok=0
+  done
+fi
 if grep -Fq "Probe current-head check readiness once" .github/workflows/agent-review.yml && \
    grep -Fq "REQUIRED_HEAD_CHECK_NAME: lint" .github/workflows/agent-review.yml && \
    grep -Fq 'select((.name // .context // "") == $name)' .github/workflows/agent-review.yml && \
@@ -1437,16 +1550,185 @@ if grep -Fq "Probe current-head check readiness once" .github/workflows/agent-re
    grep -Fq 'approval-merge-continuation.sh "$PR_NUMBER" "$REPO"' .github/workflows/agent-review.yml && \
    grep -Fq 'approval-merge-continuation.sh' .github/workflows/auto-clear-blocking-labels.yml && \
    grep -Fq 'post_independence=$(read_pr)' scripts/workflow/approval-merge-continuation.sh && \
-   grep -Fq 'durable auto-merge remains disabled pending the #1058 merge-group boundary' scripts/workflow/approval-merge-continuation.sh && \
-   ! grep -Fq -- '--squash --auto' scripts/workflow/approval-merge-continuation.sh && \
-   ! grep -Eq 'gh pr merge .*--(auto|squash|merge|rebase)([[:space:]]|$)' scripts/workflow/approval-merge-continuation.sh && \
-   ! grep -Eq 'addPullRequestToMergeQueue|enqueuePullRequest' scripts/workflow/approval-merge-continuation.sh && \
+   grep -Fq 'durable auto-merge remains disabled without an explicit governing-author arm' scripts/workflow/approval-merge-continuation.sh && \
+   grep -Fq -- '--armed-intent' scripts/workflow/approval-merge-continuation.sh && \
+   grep -Fq 'source "$ROOT/scripts/lib/merge-queue-protection.sh"' "$continuation_script" && \
+   grep -Fq -- '--claim-queue' "$continuation_script" && \
+   grep -Fq -- '--release-queue' "$continuation_script" && \
+   [ "$(grep -cF 'mergepath_merge_queue_read_topology "$REPO" "$base_ref"' "$continuation_script" || true)" -eq 3 ] && \
+   [ "$(grep -cF 'mergepath_merge_queue_validate_topology ' "$continuation_script" || true)" -eq 3 ] && \
+   [ "$continuation_full_queue_reader_ok" -eq 1 ] && \
+   [ "$continuation_enqueue_mutations" -eq 1 ] && \
+   [ "$continuation_enqueue_calls" -eq 1 ] && \
+   grep -Fq -- '-f expectedHeadOid="$head"' "$continuation_script" && \
+   grep -Fq -- '-f clientMutationId="$intent_generation"' "$continuation_script" && \
+   grep -Fq 'select($payload.clientMutationId == $client)' "$continuation_script" && \
+   grep -Fq 'select($entry.headCommit.oid == $head)' "$continuation_script" && \
+   grep -Fq 'eligible_empty_merge_queue "$intent_merge_method" "$live_merge_queue"' "$continuation_script" && \
+   grep -Fq 'eligible_empty_merge_queue "$intent_merge_method" "$claimed_queue"' "$continuation_script" && \
+   grep -Fq 'eligible_released_merge_queue "$intent_merge_method" "$released_queue"' "$continuation_script" && \
+   [ "$continuation_rest_merge_calls" -eq 0 ] && \
+   [ "$continuation_cli_merge_calls" -eq "$continuation_disable_only_calls" ] && \
+   [ "$continuation_fence_order_ok" -eq 1 ] && \
+   ! grep -Eq 'dequeuePullRequest|addPullRequestToMergeQueue|enablePullRequestAutoMerge|updatePullRequestBranch|mergePullRequest' "$continuation_script" && \
+   ! grep -Eq 'pulls/\$PR_NUMBER/(merge|update-branch)' "$continuation_script" && \
+   ! grep -Eq 'gh pr update-branch|gh pr merge .*--admin' "$continuation_script" && \
+   ! grep -Fq -- '--admin' "$continuation_script" && \
    ! grep -Fq "TEST_CHECK_WAIT_SECONDS" .github/workflows/agent-review.yml; then
   pass=$((pass + 1))
-  echo "  PASS: agent-review probes once; completed workflows re-enter stable unarmed readiness pending a merge-group boundary"
+  echo "  PASS: explicit arms validate shared queue topology at every fence, enqueue one exact head, and fully reread live state before release"
 else
-  echo "  FAIL: agent-review must avoid runner polling and keep readiness unarmed without a base-bound merge boundary" >&2
+  echo "  FAIL: armed continuation must validate shared topology before/after claim and after enqueue, perform exactly one expected-head queue enrollment, fully reread live state before release, and prohibit direct merge/update/admin/dequeue paths" >&2
   fail=$((fail + 1))
+fi
+
+echo
+echo "armed base-freshness workflow event safety (#1058)"
+auto_clear_workflow=".github/workflows/auto-clear-blocking-labels.yml"
+armed_freshness_step=$(awk '
+  /^      - name: Reconcile one-shot armed base freshness$/ {saw_step=1; next}
+  saw_step && /^        run: \|$/ {in_script=1; next}
+  in_script && /^  [^[:space:]]/ {exit}
+  in_script {print}
+' "$auto_clear_workflow")
+
+# An auto_merge_enabled delivery is itself the new source-arm event. It must
+# enter the provenance-aware reconcile operation directly: an event-only
+# protective pre-revoke would consume the arm before its timeline event can be
+# captured. Protective cleanup remains available only for missing credentials
+# and later failure handling, where it is not keyed merely to event action.
+if grep -Fq "github.event.action == 'auto_merge_enabled'" "$auto_clear_workflow" \
+   && grep -Fq 'armed-base-freshness.sh --reconcile "$PR" "$REPO"' <<<"$armed_freshness_step" \
+   && ! grep -Fq '[ "${EVENT_ACTION:-}" = "auto_merge_enabled" ]' <<<"$armed_freshness_step"; then
+  pass=$((pass + 1))
+  echo "  PASS: auto_merge_enabled enters provenance-aware reconcile without a blind event-only pre-revoke"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: auto_merge_enabled must reach reconcile without an event-action branch that blindly revokes the new arm" >&2
+fi
+
+# Marker history and native-arm state are independent race surfaces. Even an
+# unreadable status response, an empty generation, or a failed marker revoke
+# must fall through to the complete-label native-arm safety pass. Assert both
+# the ordering and the absence of an early continue/exit in that interval.
+label_status_line=$(grep -nF 'label_status=$(GH_TOKEN="$MERGEPATH_PROTECTIVE_TOKEN"' <<<"$armed_freshness_step" | head -1 | cut -d: -f1 || true)
+label_cleanup_line=$(grep -nF 'MERGEPATH_DEFER_AUTHORIZED_ARM=1' <<<"$armed_freshness_step" | head -1 | cut -d: -f1 || true)
+label_safety_order_ok=1
+if [ -z "$label_status_line" ] || [ -z "$label_cleanup_line" ] \
+   || [ "$label_status_line" -ge "$label_cleanup_line" ]; then
+  label_safety_order_ok=0
+else
+  label_marker_interval=$(sed -n "${label_status_line},${label_cleanup_line}p" <<<"$armed_freshness_step")
+  grep -Eq '^[[:space:]]*(continue|exit)([[:space:]]|$)' <<<"$label_marker_interval" \
+    && label_safety_order_ok=0
+fi
+continuation_defer_gate=$(awk '
+  /\[ "\$protection_stable" = "1" \]/ {
+    in_gate=1
+    print previous
+  }
+  in_gate {print}
+  in_gate && /exit 5/ {exit}
+  {previous=$0}
+' "$continuation_script")
+if [ "$label_safety_order_ok" -eq 1 ] \
+   && grep -Fq 'label_generation=""' <<<"$armed_freshness_step" \
+   && grep -Fq 'if [ -n "$label_generation" ]; then' <<<"$armed_freshness_step" \
+   && grep -Fq 'Blocking-label event predates any captured generation' <<<"$armed_freshness_step" \
+   && grep -Fq 'MERGEPATH_DEFER_AUTHORIZED_ARM=1' <<<"$armed_freshness_step" \
+   && grep -Fq -- '--retract-unsafe-only "$PR" "$REPO"' <<<"$armed_freshness_step" \
+   && grep -Fq 'human-hold|needs-external-review|needs-human-review|policy-violation)' <<<"$armed_freshness_step" \
+   && grep -Fq '. == "human-hold"' <<<"$continuation_defer_gate" \
+   && grep -Fq '. == "needs-external-review"' <<<"$continuation_defer_gate" \
+   && grep -Fq '. == "needs-human-review"' <<<"$continuation_defer_gate" \
+   && grep -Fq '. == "policy-violation"' <<<"$continuation_defer_gate"; then
+  pass=$((pass + 1))
+  echo "  PASS: every blocking-label path reaches independent live-arm cleanup, whose defer gate covers all four blockers"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: blocking-label processing must reach complete-label live-arm cleanup after unreadable/empty marker status, and defer-authorized cleanup must recognize all four blockers" >&2
+fi
+
+# Execute the workflow's actual protective_retract function with command
+# stubs. These cases guard the subtle ordering contract that marker errors are
+# returned only after one native cleanup attempt, rather than short-circuiting
+# before the independent safety surface is checked.
+protective_retract_function=$(awk '
+  /^          protective_retract\(\) \{$/ {in_function=1}
+  in_function {
+    line=$0
+    sub(/^          /, "", line)
+    print line
+    if ($0 == "          }") exit
+  }
+' "$auto_clear_workflow")
+protective_retract_tmp=$(mktemp -d "${TMPDIR:-/tmp}/protective-retract-check.XXXXXX")
+protective_retract_behavior_ok=0
+if PROTECTIVE_RETRACT_FUNCTION="$protective_retract_function" \
+   PROTECTIVE_RETRACT_TMP="$protective_retract_tmp" bash <<'PROTECTIVE_RETRACT_TEST'
+set -euo pipefail
+eval "$PROTECTIVE_RETRACT_FUNCTION"
+MERGEPATH_PROTECTIVE_TOKEN=workflow-token
+REPO=owner/repo
+STUB_MODE=""
+STUB_LOG=""
+
+bash() {
+  case "$*" in
+    *'armed-base-freshness.sh --status 7 owner/repo'*)
+      printf '%s\n' status >> "$STUB_LOG"
+      if [ "$STUB_MODE" = "status-error" ]; then
+        return 71
+      fi
+      printf '%s\n' '{"generation":"generation-1"}'
+      ;;
+    *'armed-base-freshness.sh --protective-revoke 7 generation-1 '*)
+      printf '%s\n' revoke >> "$STUB_LOG"
+      return 72
+      ;;
+    *'approval-merge-continuation.sh --retract-unsafe-only 7 owner/repo'*)
+      printf '%s\n' cleanup >> "$STUB_LOG"
+      return 0
+      ;;
+    *)
+      printf 'unexpected:%s\n' "$*" >> "$STUB_LOG"
+      return 99
+      ;;
+  esac
+}
+
+run_case() {
+  local mode="$1" expected_rc="$2" expected_revoke="$3" rc log
+  STUB_MODE="$mode"
+  log="$PROTECTIVE_RETRACT_TMP/$mode.log"
+  STUB_LOG="$log"
+  : > "$log"
+  if protective_retract 7; then
+    rc=0
+  else
+    rc=$?
+  fi
+  [ "$rc" -eq "$expected_rc" ]
+  [ "$(grep -c '^status$' "$log" || true)" -eq 1 ]
+  [ "$(grep -c '^revoke$' "$log" || true)" -eq "$expected_revoke" ]
+  [ "$(grep -c '^cleanup$' "$log" || true)" -eq 1 ]
+  ! grep -q '^unexpected:' "$log"
+}
+
+run_case status-error 71 0
+run_case revoke-error 72 1
+PROTECTIVE_RETRACT_TEST
+then
+  protective_retract_behavior_ok=1
+fi
+rm -rf "$protective_retract_tmp"
+if [ -n "$protective_retract_function" ] \
+   && [ "$protective_retract_behavior_ok" -eq 1 ]; then
+  pass=$((pass + 1))
+  echo "  PASS: status and revocation failures each attempt native cleanup exactly once, then preserve the marker error"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: protective_retract must attempt native cleanup once before returning status/revocation errors" >&2
 fi
 
 echo
@@ -1557,6 +1839,1089 @@ for workflow in .github/workflows/agent-review.yml .github/workflows/pr-audit.ym
 done
 
 echo
+echo "merge_group required-check bridge (#1058)"
+bridge_workflow=".github/workflows/merge-group-required-checks.yml"
+bridge_script="scripts/workflow/merge-group-required-checks.sh"
+bridge_author_helper="scripts/workflow/armed-base-freshness.sh"
+bridge_marker_lib="scripts/lib/armed-base-marker-envelope.sh"
+bridge_protection_lib="scripts/lib/merge-queue-protection.sh"
+bridge_structural_ok=1
+for required in \
+  "$bridge_workflow" "$bridge_script" "$bridge_author_helper" \
+  "$bridge_marker_lib" "$bridge_protection_lib"; do
+  [ -f "$required" ] || bridge_structural_ok=0
+done
+[ -x "$bridge_script" ] || bridge_structural_ok=0
+bridge_schema=$(grep -m1 '^MERGEPATH_ARMED_BASE_MARKER_SCHEMA=' \
+  "$bridge_marker_lib" 2>/dev/null || true)
+bridge_envelope=$(grep -m1 '^MERGEPATH_ARMED_BASE_MARKER_RE=' \
+  "$bridge_marker_lib" 2>/dev/null || true)
+[ "$bridge_schema" = \
+    'MERGEPATH_ARMED_BASE_MARKER_SCHEMA="mergepath-armed-base-freshness/v1"' ] \
+  || bridge_structural_ok=0
+[ "$bridge_envelope" = \
+    "MERGEPATH_ARMED_BASE_MARKER_RE='<!-- mergepath-armed-base-freshness:v1 (?<payload>[A-Za-z0-9+/=]+) -->'" ] \
+  || bridge_structural_ok=0
+# Both producer and bridge must consume the shared byte-level envelope while
+# retaining their own state-machine interpretation above that narrow layer.
+grep -Fq 'scripts/lib/armed-base-marker-envelope.sh' \
+  "$bridge_author_helper" 2>/dev/null || bridge_structural_ok=0
+grep -Fq 'mergepath_armed_base_marker_decode_comments' \
+  "$bridge_author_helper" 2>/dev/null || bridge_structural_ok=0
+grep -Fq 'MARKER_SCHEMA="$MERGEPATH_ARMED_BASE_MARKER_SCHEMA"' \
+  "$bridge_author_helper" 2>/dev/null || bridge_structural_ok=0
+[ "$(grep -Ec '^MARKER_RE=' "$bridge_author_helper" 2>/dev/null || true)" -eq 0 ] \
+  || bridge_structural_ok=0
+grep -Fq 'scripts/lib/armed-base-marker-envelope.sh' \
+  "$bridge_script" 2>/dev/null || bridge_structural_ok=0
+grep -Fq 'mergepath_armed_base_marker_decode_comments' \
+  "$bridge_script" 2>/dev/null || bridge_structural_ok=0
+[ "$(grep -Ec '^MARKER_(SCHEMA|RE)=' "$bridge_script" 2>/dev/null || true)" -eq 0 ] \
+  || bridge_structural_ok=0
+author_intent_block=$(awk '
+  /^intent_payload\(\) \{/ {in_function=1}
+  in_function {print}
+  in_function && /^}/ {exit}
+' "$bridge_author_helper")
+author_claim_block=$(awk '
+  /^claim_queue\(\) \{/ {in_function=1}
+  in_function {print}
+  in_function && /^}/ {exit}
+' "$bridge_author_helper")
+author_release_block=$(awk '
+  /^release_queue\(\) \{/ {in_function=1}
+  in_function {print}
+  in_function && /^}/ {exit}
+' "$bridge_author_helper")
+for fragment in \
+  'schema:$schema,kind:"intent",generation:$generation' \
+  'source_auto_merge_event_id:$source_event_id' \
+  'source_auto_merge_event_created_at:$source_event_created' \
+  'repository,repo_id,pr,pr_id,pr_author:.author' \
+  'enabled_by:.auto_merge.enabledBy.login,merge_method:.auto_merge.mergeMethod' \
+  'commit_headline:.auto_merge.commitHeadline,commit_body:.auto_merge.commitBody' \
+  'original_head:.head,base_ref,captured_base:$live_base,created_at:$created'; do
+  grep -Fq -- "$fragment" <<<"$author_intent_block" || bridge_structural_ok=0
+done
+for fragment in \
+  'schema:$schema,kind:"queue-claim",generation:$generation,repository:$repo,pr:$pr' \
+  'queue_id:$queue,target_head:$head,base_ref:$base,captured_base:$captured,created_at:$created'; do
+  grep -Fq -- "$fragment" <<<"$author_claim_block" || bridge_structural_ok=0
+done
+for fragment in \
+  'schema:$schema,kind:"queue-released",generation:$generation,repository:$repo,pr:$pr' \
+  'queue_id:$queue,entry_id:$entry,target_head:$head,base_ref:$base,captured_base:$captured,created_at:$created'; do
+  grep -Fq -- "$fragment" <<<"$author_release_block" || bridge_structural_ok=0
+done
+for fragment in \
+  'merge_group:' \
+  'types: [checks_requested]' \
+  'ref: ${{ github.event.merge_group.base_sha }}' \
+  'persist-credentials: false' \
+  'GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}' \
+  'GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}' \
+  'GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}' \
+  'GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}' \
+  'DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}' \
+  'GH_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}' \
+  'scripts/workflow/merge-group-required-checks.sh' \
+  '--head-sha "$GROUP_HEAD_SHA"' \
+  '--head-ref "$GROUP_HEAD_REF"' \
+  '--base-sha "$GROUP_BASE_SHA"' \
+  '--base-ref "$GROUP_BASE_REF"' \
+  '--default-branch "$DEFAULT_BRANCH"'; do
+  grep -Fq -- "$fragment" "$bridge_workflow" 2>/dev/null || bridge_structural_ok=0
+done
+[ "$(grep -Fc 'github.token' "$bridge_workflow" 2>/dev/null || true)" -eq 0 ] \
+  || bridge_structural_ok=0
+for fragment in \
+  'mergepath_merge_queue_read_topology' \
+  'mergepath_merge_queue_validate_topology' \
+  'itemTypes:[LABELED_EVENT,AUTO_MERGE_ENABLED_EVENT]' \
+  'source_auto_merge_event_id' \
+  'needs-external-review' \
+  '.items | to_entries[]' \
+  'gh api user --jq .login'; do
+  grep -Fq -- "$fragment" "$bridge_script" 2>/dev/null || bridge_structural_ok=0
+done
+for fragment in \
+  'viewer{login}' \
+  'viewerPermission' \
+  'implicitQueue:mergeQueue{' \
+  'explicitQueue:mergeQueue(branch:$branch)' \
+  'branchProtectionRules(first:2)' \
+  'matchingRefs(first:2)' \
+  'repos/$repo/rulesets?includes_parents=true&per_page=100' \
+  'repos/$repo/branches/$encoded/protection' \
+  'mergepath_merge_queue_validate_classic_protection' \
+  'mergepath_merge_queue_validate_topology' \
+  'mergepath_merge_queue_topology_signature'; do
+  grep -Fq -- "$fragment" "$bridge_protection_lib" 2>/dev/null \
+    || bridge_structural_ok=0
+done
+if grep -Eq '(^|[^[:alnum:]_])mutation[[:space:]]*\(' \
+     "$bridge_script" "$bridge_protection_lib" \
+   || grep -Eq 'gh[[:space:]]+(pr|issue)[[:space:]]|gh[[:space:]]+api[^\n]*(-X|--method|--raw-field|--input)' \
+     "$bridge_script" "$bridge_protection_lib"; then
+  bridge_structural_ok=0
+fi
+for context in \
+  'Label Gate' \
+  'Self-Review Required' \
+  'CodeRabbit unresolved blocking findings' \
+  'Codex P1 unresolved threads' \
+  'Merge clearance gate'; do
+  [ "$(grep -Ec "^[[:space:]]+- ${context}$" "$bridge_workflow" 2>/dev/null || true)" -eq 1 ] \
+    || bridge_structural_ok=0
+done
+[ "$(grep -Fc 'name: ${{ matrix.context_name }}' "$bridge_workflow" 2>/dev/null || true)" -eq 1 ] \
+  || bridge_structural_ok=0
+[ "$(awk '
+  /^[[:space:]]+context_name:/ {in_contexts=1; next}
+  in_contexts && /^[[:space:]]+- / {count++; next}
+  in_contexts {in_contexts=0}
+  END {print count + 0}
+' "$bridge_workflow")" -eq 5 ] || bridge_structural_ok=0
+[ "$(grep -Fc 'if: ${{ always() }}' "$bridge_workflow" 2>/dev/null || true)" -eq 1 ] \
+  || bridge_structural_ok=0
+[ "$(grep -Fc 'needs: [authorize]' "$bridge_workflow" 2>/dev/null || true)" -eq 1 ] \
+  || bridge_structural_ok=0
+[ "$(grep -Fc 'BRIDGE_RESULT: ${{ needs.authorize.result }}' "$bridge_workflow" 2>/dev/null || true)" -eq 1 ] \
+  || bridge_structural_ok=0
+[ "$(grep -Fc '[ "$BRIDGE_RESULT" = "success" ]' "$bridge_workflow" 2>/dev/null || true)" -eq 1 ] \
+  || bridge_structural_ok=0
+[ "$(grep -Fc 'fail-fast: false' "$bridge_workflow" 2>/dev/null || true)" -eq 1 ] \
+  || bridge_structural_ok=0
+if ! awk '
+  /^on:/ { in_on=1; next }
+  in_on && /^[^[:space:]#]/ { in_on=0 }
+  in_on && /^[[:space:]]+merge_group:/ { saw_group=1 }
+  in_on && saw_group && /types:[[:space:]]*\[checks_requested\]/ { saw_type=1 }
+  END { exit (saw_group && saw_type) ? 0 : 1 }
+' .github/workflows/repo_lint.yml; then
+  bridge_structural_ok=0
+fi
+if [ "$bridge_structural_ok" -eq 1 ]; then
+  pass=$((pass + 1))
+  echo "  PASS: merge_group checks run trusted base code and publish all six required contexts on the synthetic head"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: merge_group workflow/repo-lint trigger no longer preserves the trusted singleton bridge and exact required-context names" >&2
+fi
+
+# Executable adversarial seam. Keep it here rather than adding a new tests/
+# file: #1058 extends the existing workflow parser/checker surface, and the
+# issue explicitly requires structural coverage to extend that surface.
+bridge_tmp=$(mktemp -d "${TMPDIR:-/tmp}/merge-group-bridge.XXXXXX")
+trap 'rm -rf "$bridge_tmp"' EXIT
+mkdir -p "$bridge_tmp/root/.github" "$bridge_tmp/root/scripts/lib" \
+  "$bridge_tmp/root/scripts/workflow" "$bridge_tmp/bin"
+cp "$bridge_script" "$bridge_tmp/root/scripts/workflow/merge-group-required-checks.sh"
+cp scripts/lib/armed-base-marker-envelope.sh scripts/lib/gh-api-array.sh \
+  scripts/lib/blocking-labels.sh scripts/lib/merge-queue-protection.sh \
+  scripts/lib/review-policy-scalar.sh "$bridge_tmp/root/scripts/lib/"
+cat > "$bridge_tmp/root/.github/review-policy.yml" <<'YAML'
+author_identity: nathanjohnpayne
+YAML
+for predicate in \
+  review-feedback-accounting.sh resolve-pr-threads.sh \
+  coderabbit-severity-gate.sh codex-p1-gate.sh merge-clearance-gate.sh; do
+  cat > "$bridge_tmp/root/scripts/$predicate" <<'STUB'
+#!/usr/bin/env bash
+printf '%s|%s|cr=%s|codex=%s|head=%s|base=%s|materialize=%s\n' \
+  "${0##*/}" "$*" "${REQUIRE_REVIEW_SUMMARY:-}" \
+  "${CODEX_P1_EXPECTED_HEAD_SHA:-}" "${MERGE_CLEARANCE_EXPECTED_HEAD_SHA:-}" \
+  "${MERGE_CLEARANCE_EXPECTED_BASE_SHA:-}" \
+  "${MERGE_CLEARANCE_MATERIALIZE_DEFAULT_POLICY:-}" >> "${STUB_GATE_LOG:?}"
+exit "${STUB_GATE_RC:-0}"
+STUB
+  chmod +x "$bridge_tmp/root/scripts/$predicate"
+done
+cat > "$bridge_tmp/root/scripts/workflow/approval-independence-check.sh" <<'STUB'
+#!/usr/bin/env bash
+printf 'approval-independence-check.sh|%s\n' "$*" >> "${STUB_GATE_LOG:?}"
+exit "${STUB_GATE_RC:-0}"
+STUB
+chmod +x "$bridge_tmp/root/scripts/workflow/approval-independence-check.sh"
+cat > "$bridge_tmp/root/scripts/validate-pr-body.sh" <<'STUB'
+#!/usr/bin/env bash
+cat >/dev/null
+printf 'validate-pr-body.sh|%s\n' "$*" >> "${STUB_GATE_LOG:?}"
+exit "${STUB_GATE_RC:-0}"
+STUB
+chmod +x "$bridge_tmp/root/scripts/validate-pr-body.sh"
+
+cat > "$bridge_tmp/bin/git" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1" = "rev-parse" ] && [ "$2" = "HEAD" ]; then
+  printf '%s\n' "${STUB_EVENT_BASE:?}"
+  exit 0
+fi
+echo "unexpected git call: $*" >&2
+exit 90
+STUB
+chmod +x "$bridge_tmp/bin/git"
+cat > "$bridge_tmp/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = "api" ] || { echo "unexpected gh call: $*" >&2; exit 90; }
+shift
+if [ "${1:-}" = "graphql" ]; then
+  if [[ "$*" == *timelineItems* ]]; then
+    printf '%s\n' "$*" >> "$STUB_DIR/timeline-args.log"
+    count=$(cat "$STUB_DIR/timeline-count")
+    count=$((count + 1))
+    echo "$count" > "$STUB_DIR/timeline-count"
+    if [ "$count" -gt 1 ] && [ -s "$STUB_DIR/timeline-after.json" ]; then
+      cat "$STUB_DIR/timeline-after.json"
+    else
+      cat "$STUB_DIR/timeline.json"
+    fi
+  elif [[ "$*" == *branchProtectionRules* ]]; then
+    printf '%s\n' "$*" >> "$STUB_DIR/rule-args.log"
+    count=$(cat "$STUB_DIR/rule-count")
+    count=$((count + 1))
+    echo "$count" > "$STUB_DIR/rule-count"
+    if [ "$count" -gt 1 ] && [ -s "$STUB_DIR/rule-after.json" ]; then
+      cat "$STUB_DIR/rule-after.json"
+    else
+      cat "$STUB_DIR/rules.json"
+    fi
+  else
+    printf '%s\n' "$*" >> "$STUB_DIR/queue-args.log"
+    count=$(cat "$STUB_DIR/queue-count")
+    count=$((count + 1))
+    echo "$count" > "$STUB_DIR/queue-count"
+    if [ "$count" -gt 1 ] && [ -s "$STUB_DIR/queue-after.json" ]; then
+      cat "$STUB_DIR/queue-after.json"
+    else
+      cat "$STUB_DIR/queue.json"
+    fi
+  fi
+  exit 0
+fi
+if [ "${1:-}" = "user" ]; then
+  cat "$STUB_DIR/user-login"
+  exit 0
+fi
+if [ "${1:-}" = "--paginate" ]; then
+  endpoint="$2"
+  case "$endpoint" in
+    repos/owner/repo/issues/7/comments*) cat "$STUB_DIR/comments.json" ;;
+    repos/owner/repo/issues/7/labels*) cat "$STUB_DIR/labels.json" ;;
+    repos/owner/repo/rulesets*) cat "$STUB_DIR/rulesets.json" ;;
+    *) echo "unexpected paginated endpoint: $endpoint" >&2; exit 90 ;;
+  esac
+  exit 0
+fi
+endpoint="${1:-}"
+case "$endpoint" in
+  repos/owner/repo/git/ref/heads/gh-readonly-queue/main/pr-7-deadbeef)
+    count=$(cat "$STUB_DIR/group-ref-count")
+    count=$((count + 1))
+    echo "$count" > "$STUB_DIR/group-ref-count"
+    if [ "$count" -gt 1 ] && [ -s "$STUB_DIR/group-ref-after.json" ]; then
+      cat "$STUB_DIR/group-ref-after.json"
+    else
+      cat "$STUB_DIR/group-ref.json"
+    fi ;;
+  "repos/owner/repo/compare/${STUB_CAPTURED:?}...${STUB_ENTRY_BASE:?}")
+    cat "$STUB_DIR/compare-captured-entry.json" ;;
+  "repos/owner/repo/compare/${STUB_ENTRY_BASE:?}...${STUB_EVENT_BASE:?}")
+    cat "$STUB_DIR/compare-entry-event.json" ;;
+  repos/owner/repo/branches/main/protection)
+    count=$(cat "$STUB_DIR/protection-count")
+    count=$((count + 1))
+    echo "$count" > "$STUB_DIR/protection-count"
+    if [ "$count" -gt 1 ] && [ -s "$STUB_DIR/protection-after.json" ]; then
+      cat "$STUB_DIR/protection-after.json"
+    else
+      cat "$STUB_DIR/protection.json"
+    fi ;;
+  repos/owner/repo/pulls/7) cat "$STUB_DIR/pr.json" ;;
+  *) echo "unexpected endpoint: $endpoint" >&2; exit 90 ;;
+esac
+STUB
+chmod +x "$bridge_tmp/bin/gh"
+
+bridge_captured=$(printf '1%.0s' $(seq 1 40))
+bridge_base=$(printf '2%.0s' $(seq 1 40))
+bridge_head=$(printf '3%.0s' $(seq 1 40))
+bridge_group=$(printf '4%.0s' $(seq 1 40))
+bridge_entry_base=$(printf '5%.0s' $(seq 1 40))
+bridge_marker() {
+  local id="$1" author="$2" payload="$3" encoded body
+  encoded=$(printf '%s' "$payload" | base64 | tr -d '\r\n')
+  body="marker\n\n<!-- mergepath-armed-base-freshness:v1 $encoded -->"
+  jq -cn --argjson id "$id" --arg author "$author" --arg body "$body" \
+    '{id:$id,user:{login:$author},body:$body,created_at:"2026-08-31T00:00:00Z"}'
+}
+bridge_intent=$(jq -cnS --arg captured "$bridge_captured" --arg head "$bridge_head" '
+  {schema:"mergepath-armed-base-freshness/v1",kind:"intent",generation:"gen-1",
+   repository:"owner/repo",pr:7,original_head:$head,base_ref:"main",
+   captured_base:$captured,pr_author:"nathanjohnpayne",enabled_by:"nathanjohnpayne",
+   enabled_at:"2026-08-31T00:00:00Z",source_auto_merge_event_id:"AUTO1",
+   source_auto_merge_event_created_at:"2026-08-31T00:00:00Z",
+   merge_method:"SQUASH",commit_headline:null,commit_body:null,
+   created_at:"2026-08-31T00:00:00Z"}')
+bridge_claim=$(jq -cnS --arg captured "$bridge_captured" --arg head "$bridge_head" '
+  {schema:"mergepath-armed-base-freshness/v1",kind:"queue-claim",generation:"gen-1",
+   repository:"owner/repo",pr:7,queue_id:"QUEUE",target_head:$head,base_ref:"main",
+   captured_base:$captured,created_at:"2026-08-31T00:00:01Z"}')
+bridge_release=$(jq -cnS --arg captured "$bridge_captured" --arg head "$bridge_head" '
+  {schema:"mergepath-armed-base-freshness/v1",kind:"queue-released",generation:"gen-1",
+   repository:"owner/repo",pr:7,queue_id:"QUEUE",entry_id:"ENTRY",
+   target_head:$head,base_ref:"main",captured_base:$captured,
+   created_at:"2026-08-31T00:00:02Z"}')
+bridge_revocation=$(jq -cnS '
+  {schema:"mergepath-armed-base-freshness/v1",kind:"protective-revocation",generation:"gen-1",
+   repository:"owner/repo",pr:7,reason:"race",created_at:"2026-08-31T00:00:03Z"}')
+bridge_i_comment=$(bridge_marker 101 nathanjohnpayne "$bridge_intent")
+bridge_c_comment=$(bridge_marker 102 nathanjohnpayne "$bridge_claim")
+bridge_r_comment=$(bridge_marker 103 nathanjohnpayne "$bridge_release")
+bridge_x_comment=$(bridge_marker 104 'github-actions[bot]' "$bridge_revocation")
+
+jq -cn --arg base "$bridge_base" --arg entry_base "$bridge_entry_base" \
+  --arg head "$bridge_head" '
+  {data:{repository:{nameWithOwner:"owner/repo",
+    owner:{__typename:"Organization",login:"owner"},
+    defaultBranchRef:{name:"main",target:{oid:$base}},
+    mergeQueue:{id:"QUEUE",configuration:{maximumEntriesToBuild:1,
+      maximumEntriesToMerge:1,minimumEntriesToMerge:1,mergeMethod:"SQUASH",
+      mergingStrategy:"ALLGREEN"},entries:{totalCount:1,
+      pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"ENTRY",
+      baseCommit:{oid:$entry_base},headCommit:{oid:$head},
+      enqueuer:{login:"nathanjohnpayne"},jump:false,solo:false,state:"AWAITING_CHECKS",
+      mergeQueue:{id:"QUEUE"},pullRequest:{id:"PRID",number:7,state:"OPEN",
+      isDraft:false,headRefOid:$head,baseRefName:"main",stack:null,
+      author:{login:"nathanjohnpayne"},autoMergeRequest:null}}]}}}}}
+' > "$bridge_tmp/queue.json"
+cp "$bridge_tmp/queue.json" "$bridge_tmp/queue-good.json"
+: > "$bridge_tmp/queue-after.json"
+ jq -cn --arg base "$bridge_base" '
+  def config: {maximumEntriesToBuild:1,maximumEntriesToMerge:1,
+    minimumEntriesToMerge:1,mergeMethod:"SQUASH",mergingStrategy:"ALLGREEN"};
+  def queue: {id:"QUEUE",repository:{nameWithOwner:"owner/repo"},
+    configuration:config};
+  {data:{viewer:{login:"nathanjohnpayne"},repository:{
+    nameWithOwner:"owner/repo",viewerPermission:"ADMIN",
+    owner:{__typename:"Organization",login:"owner"},
+    defaultBranchRef:{name:"main",prefix:"refs/heads/",target:{oid:$base}},
+    implicitQueue:queue,explicitQueue:queue,
+    branchProtectionRules:{totalCount:1,
+      pageInfo:{hasNextPage:false,endCursor:null},nodes:[{pattern:"main",
+      matchingRefs:{totalCount:1,pageInfo:{hasNextPage:false,endCursor:null},
+        nodes:[{id:"REF",name:"main",prefix:"refs/heads/",target:{oid:$base}}]}}]}}}}
+' > "$bridge_tmp/rules.json"
+cp "$bridge_tmp/rules.json" "$bridge_tmp/rules-good.json"
+: > "$bridge_tmp/rule-after.json"
+jq -cn '
+  {required_status_checks:{strict:true,contexts:[
+      "Label Gate","Self-Review Required",
+      "CodeRabbit unresolved blocking findings","Codex P1 unresolved threads",
+      "Merge clearance gate","lint"],checks:[
+      {context:"Label Gate",app_id:15368},
+      {context:"Self-Review Required",app_id:15368},
+      {context:"CodeRabbit unresolved blocking findings",app_id:15368},
+      {context:"Codex P1 unresolved threads",app_id:15368},
+      {context:"Merge clearance gate",app_id:15368},
+      {context:"lint",app_id:15368}]},
+   enforce_admins:{enabled:true},
+   required_pull_request_reviews:{dismiss_stale_reviews:true,
+     bypass_pull_request_allowances:{users:[],teams:[],apps:[]}},
+   required_conversation_resolution:{enabled:true}}
+' > "$bridge_tmp/protection.json"
+cp "$bridge_tmp/protection.json" "$bridge_tmp/protection-good.json"
+: > "$bridge_tmp/protection-after.json"
+printf '%s\n' '[]' > "$bridge_tmp/rulesets.json"
+printf '%s\n' 'nathanjohnpayne' > "$bridge_tmp/user-login"
+jq -cn '
+  {data:{repository:{nameWithOwner:"owner/repo",pullRequest:{id:"PRID",number:7,
+    timelineItems:{totalCount:1,pageInfo:{hasNextPage:false,endCursor:null},
+      nodes:[{__typename:"AutoMergeEnabledEvent",id:"AUTO1",
+        createdAt:"2026-08-31T00:00:00Z",actor:{login:"nathanjohnpayne"},
+        enabler:{login:"nathanjohnpayne"}}]}}}}}
+' > "$bridge_tmp/timeline.json"
+cp "$bridge_tmp/timeline.json" "$bridge_tmp/timeline-good.json"
+: > "$bridge_tmp/timeline-after.json"
+jq -cn --arg base "$bridge_base" --arg head "$bridge_head" '
+  {state:"open",draft:false,head:{sha:$head,repo:{full_name:"owner/repo"}},
+   base:{ref:"main",sha:$base,repo:{default_branch:"main"}},
+   user:{login:"nathanjohnpayne"},body:"## Self-review\n\n- Checked",
+   auto_merge:null}' > "$bridge_tmp/pr.json"
+cp "$bridge_tmp/pr.json" "$bridge_tmp/pr-good.json"
+printf '%s\n' '[]' > "$bridge_tmp/labels.json"
+jq -cn --arg sha "$bridge_group" '
+  {ref:"refs/heads/gh-readonly-queue/main/pr-7-deadbeef",
+   object:{type:"commit",sha:$sha}}' > "$bridge_tmp/group-ref.json"
+cp "$bridge_tmp/group-ref.json" "$bridge_tmp/group-ref-good.json"
+: > "$bridge_tmp/group-ref-after.json"
+jq -cn --arg captured "$bridge_captured" --arg entry "$bridge_entry_base" '
+  {status:"ahead",base_commit:{sha:$captured},merge_base_commit:{sha:$captured},
+   commits:[{sha:$entry}]}' > "$bridge_tmp/compare-captured-entry.json"
+jq -cn --arg entry "$bridge_entry_base" --arg base "$bridge_base" '
+  {status:"ahead",base_commit:{sha:$entry},merge_base_commit:{sha:$entry},
+   commits:[{sha:$base}]}' > "$bridge_tmp/compare-entry-event.json"
+cp "$bridge_tmp/compare-captured-entry.json" \
+  "$bridge_tmp/compare-captured-entry-good.json"
+cp "$bridge_tmp/compare-entry-event.json" \
+  "$bridge_tmp/compare-entry-event-good.json"
+run_bridge_fixture() {
+  echo 0 > "$bridge_tmp/queue-count"
+  echo 0 > "$bridge_tmp/rule-count"
+  echo 0 > "$bridge_tmp/protection-count"
+  echo 0 > "$bridge_tmp/group-ref-count"
+  echo 0 > "$bridge_tmp/timeline-count"
+  : > "$bridge_tmp/queue-args.log"
+  : > "$bridge_tmp/rule-args.log"
+  : > "$bridge_tmp/timeline-args.log"
+  : > "$bridge_tmp/gates.log"
+  PATH="$bridge_tmp/bin:$PATH" GH_TOKEN=test \
+    MERGEPATH_REPO_ROOT="$bridge_tmp/root" \
+    MERGEPATH_MERGE_GROUP_RELEASE_WAIT_SECONDS=0 \
+    STUB_DIR="$bridge_tmp" STUB_EVENT_BASE="$bridge_base" \
+    STUB_CAPTURED="$bridge_captured" STUB_ENTRY_BASE="$bridge_entry_base" \
+    STUB_GATE_LOG="$bridge_tmp/gates.log" \
+    "$bridge_tmp/root/scripts/workflow/merge-group-required-checks.sh" \
+      --repo owner/repo --head-sha "$bridge_group" \
+      --head-ref "refs/heads/gh-readonly-queue/main/pr-7-deadbeef" \
+      --base-sha "$bridge_base" --base-ref refs/heads/main \
+      --default-branch main > "$bridge_tmp/out" 2> "$bridge_tmp/err"
+}
+
+jq -cn --argjson i "$bridge_i_comment" --argjson c "$bridge_c_comment" \
+  --argjson r "$bridge_r_comment" '[$i,$c,$r]' > "$bridge_tmp/comments.json"
+
+bridge_spoof_payload=$(printf '%s' "$bridge_release" | jq -cS \
+  '._comment_id = -1 | ._comment_author = "forged"')
+bridge_spoof_comment=$(bridge_marker 103 nathanjohnpayne "$bridge_spoof_payload")
+bridge_foreign_payload=$(printf '%s' "$bridge_release" | jq -cS \
+  '.schema = "mergepath-armed-base-freshness/v2"')
+bridge_foreign_comment=$(bridge_marker 104 nathanjohnpayne "$bridge_foreign_payload")
+bridge_malformed_comment=$(jq -cn '
+  {id:105,user:{login:"nathanjohnpayne"},
+   body:"<!-- mergepath-armed-base-freshness:v1 !!! -->",
+   created_at:"2026-08-31T00:00:00Z"}')
+# shellcheck source=../lib/armed-base-marker-envelope.sh
+. "$bridge_tmp/root/scripts/lib/armed-base-marker-envelope.sh"
+bridge_decode_input=$(jq -cn --argjson good "$bridge_spoof_comment" \
+  --argjson foreign "$bridge_foreign_comment" \
+  --argjson malformed "$bridge_malformed_comment" '[$good,$foreign,$malformed]')
+bridge_decoded=$(mergepath_armed_base_marker_decode_comments "$bridge_decode_input")
+if printf '%s' "$bridge_decoded" | jq -e '
+  length == 1 and .[0]._comment_id == 103 and
+  .[0]._comment_author == "nathanjohnpayne" and
+  .[0].kind == "queue-released"
+' >/dev/null 2>&1; then
+  pass=$((pass + 1))
+  echo "  PASS: shared envelope decoder ignores malformed/foreign markers and overwrites spoofed metadata"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: shared marker envelope decoder accepted foreign data or spoofed metadata" >&2
+fi
+
+if run_bridge_fixture \
+   && [ "$(wc -l < "$bridge_tmp/gates.log" | tr -d ' ')" -eq 7 ] \
+   && grep -Fq 'validate-pr-body.sh|--self-review-only' "$bridge_tmp/gates.log" \
+   && grep -Fq 'review-feedback-accounting.sh|7 owner/repo' "$bridge_tmp/gates.log" \
+   && grep -Fq 'resolve-pr-threads.sh|7 --repo owner/repo --list' "$bridge_tmp/gates.log" \
+   && grep -Fq "cr=true" "$bridge_tmp/gates.log" \
+   && grep -Fq "codex=$bridge_head" "$bridge_tmp/gates.log" \
+   && grep -Fq "base=$bridge_base|materialize=true" "$bridge_tmp/gates.log" \
+   && grep -Fq -- "--merge-login nathanjohnpayne" "$bridge_tmp/gates.log"; then
+  pass=$((pass + 1))
+  echo "  PASS: released singleton entry runs every exact-head policy predicate and accepts a newer descendant main tip"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: released singleton bridge fixture did not clear all predicates: $(tr '\n' ' ' < "$bridge_tmp/err")" >&2
+fi
+
+jq '
+  .data.repository.mergeQueue.entries.pageInfo = {
+    hasNextPage:true,endCursor:"CURSOR-1"
+  } |
+  .data.repository.mergeQueue.entries.nodes = []
+' "$bridge_tmp/queue-good.json" > "$bridge_tmp/queue.json"
+jq '
+  .data.repository.mergeQueue.entries.pageInfo = {
+    hasNextPage:false,endCursor:null
+  }
+' "$bridge_tmp/queue-good.json" > "$bridge_tmp/queue-after.json"
+if run_bridge_fixture \
+   && [ "$(cat "$bridge_tmp/queue-count")" -eq 3 ] \
+   && grep -Fq 'after=CURSOR-1' "$bridge_tmp/queue-args.log"; then
+  pass=$((pass + 1))
+  echo "  PASS: queue entries are accumulated through an explicit GraphQL cursor loop"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: merge queue pagination did not follow and validate the live end cursor: $(tr '\n' ' ' < "$bridge_tmp/err") calls=$(cat "$bridge_tmp/queue-count") args=$(tr '\n' ';' < "$bridge_tmp/queue-args.log")" >&2
+fi
+cp "$bridge_tmp/queue-good.json" "$bridge_tmp/queue.json"
+: > "$bridge_tmp/queue-after.json"
+
+jq '
+  .data.repository.pullRequest.timelineItems.totalCount = 2 |
+  .data.repository.pullRequest.timelineItems.pageInfo = {
+    hasNextPage:true,endCursor:"TIMELINE-CURSOR-1"
+  }
+' "$bridge_tmp/timeline-good.json" > "$bridge_tmp/timeline.json"
+jq '
+  .data.repository.pullRequest.timelineItems.totalCount = 2 |
+  .data.repository.pullRequest.timelineItems.pageInfo = {
+    hasNextPage:false,endCursor:null
+  } |
+  .data.repository.pullRequest.timelineItems.nodes = [{
+    __typename:"LabeledEvent",id:"PAGE2-LABEL",
+    createdAt:"2026-08-31T00:00:01Z",actor:{login:"reviewer"},
+    label:{name:"human-hold"}}
+  ]
+' "$bridge_tmp/timeline-good.json" > "$bridge_tmp/timeline-after.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && [ "$(cat "$bridge_tmp/timeline-count")" -eq 2 ] \
+   && grep -Fq 'after=TIMELINE-CURSOR-1' "$bridge_tmp/timeline-args.log" \
+   && grep -Fq 'blocking label or different auto-merge event superseded' \
+     "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: generation timeline walks page two before authorizing a released arm"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: page-two blocking timeline event was not accumulated and rejected" >&2
+fi
+cp "$bridge_tmp/timeline-good.json" "$bridge_tmp/timeline.json"
+: > "$bridge_tmp/timeline-after.json"
+
+jq '
+  .data.repository.pullRequest.timelineItems.totalCount = 2 |
+  .data.repository.pullRequest.timelineItems.nodes =
+    ([{__typename:"AutoMergeEnabledEvent",id:"AUTO0",
+       createdAt:"2026-08-31T00:00:00Z",actor:{login:"nathanjohnpayne"},
+       enabler:{login:"nathanjohnpayne"}}] +
+     .data.repository.pullRequest.timelineItems.nodes)
+' "$bridge_tmp/timeline-good.json" > "$bridge_tmp/timeline.json"
+if run_bridge_fixture \
+   && [ "$(wc -l < "$bridge_tmp/gates.log" | tr -d ' ')" -eq 7 ]; then
+  pass=$((pass + 1))
+  echo "  PASS: a fresh source arm can supersede an older same-second arm by timeline position"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: older same-second auto-merge event incorrectly revoked the fresh source generation" >&2
+fi
+cp "$bridge_tmp/timeline-good.json" "$bridge_tmp/timeline.json"
+
+printf '%s\n' 'wrong-author' > "$bridge_tmp/user-login"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq "is not governing author 'nathanjohnpayne'" "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: the administrative read token must resolve to the governing author"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: a foreign bridge token reached live queue or policy evaluation" >&2
+fi
+printf '%s\n' 'nathanjohnpayne' > "$bridge_tmp/user-login"
+
+jq '
+  .data.repository.viewerPermission = "WRITE" |
+  .data.repository.branchProtectionRules.totalCount = 0 |
+  .data.repository.branchProtectionRules.nodes = []
+' "$bridge_tmp/rules-good.json" > "$bridge_tmp/rules.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'governing-author ADMIN visibility' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a permission-filtered empty rule inventory cannot masquerade as queue eligibility"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: WRITE permission with a silently empty rule inventory reached policy predicates" >&2
+fi
+
+jq '
+  .data.repository.branchProtectionRules.totalCount = 0 |
+  .data.repository.branchProtectionRules.nodes = []
+' "$bridge_tmp/rules-good.json" > "$bridge_tmp/rules.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'one exact default rule/ref/queue' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: ADMIN visibility with zero classic rules cannot authorize a queue"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: zero classic branch-protection rules reached policy predicates" >&2
+fi
+
+jq --arg base "$bridge_base" '
+  .data.repository.branchProtectionRules.totalCount = 2 |
+  .data.repository.branchProtectionRules.nodes += [{pattern:"release",
+    matchingRefs:{totalCount:1,pageInfo:{hasNextPage:false,endCursor:null},
+      nodes:[{id:"REF2",name:"release",prefix:"refs/heads/",target:{oid:$base}}]}}]
+' "$bridge_tmp/rules-good.json" > "$bridge_tmp/rules.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'one exact default rule/ref/queue' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a second rule returned by first:2 makes the initial queue topology ineligible"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: second classic branch-protection rule reached policy predicates" >&2
+fi
+
+jq '
+  .data.repository.branchProtectionRules.pageInfo = {
+    hasNextPage:true,endCursor:"RULE-CURSOR-1"
+  }
+' "$bridge_tmp/rules-good.json" > "$bridge_tmp/rules.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'one exact default rule/ref/queue' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a page-two classic rule cannot hide behind a truncated first:2 snapshot"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: truncated branch-protection rule inventory reached policy predicates" >&2
+fi
+cp "$bridge_tmp/rules-good.json" "$bridge_tmp/rules.json"
+
+jq '.data.repository.branchProtectionRules.nodes[0].pattern = "main*"' \
+  "$bridge_tmp/rules-good.json" > "$bridge_tmp/rules.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'one exact default rule/ref/queue' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: wildcard classic protection cannot stand in for one exact default-branch queue rule"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: wildcard branch protection reached merge-group policy predicates" >&2
+fi
+cp "$bridge_tmp/rules-good.json" "$bridge_tmp/rules.json"
+
+jq '.data.repository.branchProtectionRules.nodes[0].matchingRefs.nodes[0].name = "other"' \
+  "$bridge_tmp/rules-good.json" > "$bridge_tmp/rules.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'one exact default rule/ref/queue' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: the sole classic rule must resolve to the exact default-branch ref"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: wrong matching ref reached merge-group policy predicates" >&2
+fi
+
+jq '
+  .data.repository.branchProtectionRules.nodes[0].matchingRefs.totalCount = 2 |
+  .data.repository.branchProtectionRules.nodes[0].matchingRefs.pageInfo = {
+    hasNextPage:true,endCursor:"REF-CURSOR-1"
+  }
+' "$bridge_tmp/rules-good.json" > "$bridge_tmp/rules.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'one exact default rule/ref/queue' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a page-two matching ref cannot hide behind a truncated first:2 snapshot"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: truncated matching-ref inventory reached policy predicates" >&2
+fi
+
+jq '.data.repository.implicitQueue = null' \
+  "$bridge_tmp/rules-good.json" > "$bridge_tmp/rules.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'one exact default rule/ref/queue' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: the omitted default-queue alias must resolve non-null"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: null omitted queue alias reached policy predicates" >&2
+fi
+
+jq '.data.repository.explicitQueue.id = "OTHER-QUEUE"' \
+  "$bridge_tmp/rules-good.json" > "$bridge_tmp/rules.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'one exact default rule/ref/queue' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: omitted and explicit default-queue aliases must resolve one identity"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: mismatched explicit queue alias reached policy predicates" >&2
+fi
+cp "$bridge_tmp/rules-good.json" "$bridge_tmp/rules.json"
+
+printf '%s\n' '[{"id":99,"name":"alternate policy"}]' > "$bridge_tmp/rulesets.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'one exact default rule/ref/queue' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: any repository ruleset makes the initial classic-only queue topology ineligible"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: a repository ruleset reached merge-group policy predicates" >&2
+fi
+printf '%s\n' '[]' > "$bridge_tmp/rulesets.json"
+
+jq '
+  .required_status_checks.contexts |=
+    map(select(. != "Merge clearance gate")) |
+  .required_status_checks.checks |=
+    map(select(.context != "Merge clearance gate"))
+' "$bridge_tmp/protection-good.json" > "$bridge_tmp/protection.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'exact enforced six-check protection contract' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a missing required bridge context cannot authorize the merge group"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: incomplete required bridge contexts reached policy predicates" >&2
+fi
+
+jq '.required_status_checks.checks[0].app_id = 1' \
+  "$bridge_tmp/protection-good.json" > "$bridge_tmp/protection.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'exact enforced six-check protection contract' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: every required queue context must remain pinned to the Actions app"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: wrong-app required context reached policy predicates" >&2
+fi
+
+jq '.required_pull_request_reviews.dismiss_stale_reviews = false' \
+  "$bridge_tmp/protection-good.json" > "$bridge_tmp/protection.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'exact enforced six-check protection contract' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: stale-review dismissal cannot be disabled before bridge authorization"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: review-protection drift reached policy predicates" >&2
+fi
+
+jq '.required_conversation_resolution.enabled = false' \
+  "$bridge_tmp/protection-good.json" > "$bridge_tmp/protection.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'exact enforced six-check protection contract' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: required conversation resolution cannot be disabled before authorization"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: conversation-protection drift reached policy predicates" >&2
+fi
+
+jq '.required_pull_request_reviews.bypass_pull_request_allowances.users = [{login:"admin"}]' \
+  "$bridge_tmp/protection-good.json" > "$bridge_tmp/protection.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'exact enforced six-check protection contract' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: pull-request-review bypass actors invalidate merge-group authorization"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: a review bypass allowance reached policy predicates" >&2
+fi
+
+cp "$bridge_tmp/protection-good.json" "$bridge_tmp/protection.json"
+jq '.enforce_admins.enabled = false' \
+  "$bridge_tmp/protection-good.json" > "$bridge_tmp/protection-after.json"
+if ! run_bridge_fixture && [ -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'protection topology became unsafe during evaluation' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: administrator-enforcement drift after predicates cannot inherit the earlier bridge verdict"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: post-predicate administrator-protection drift was not rejected" >&2
+fi
+: > "$bridge_tmp/protection-after.json"
+
+jq --arg wrong "$bridge_head" '.object.sha = $wrong' \
+  "$bridge_tmp/group-ref-good.json" > "$bridge_tmp/group-ref.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'live merge-group ref does not match the event head' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: the event head must remain the exact live merge-group ref target"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: mismatched live merge-group ref reached policy predicates" >&2
+fi
+cp "$bridge_tmp/group-ref-good.json" "$bridge_tmp/group-ref.json"
+
+jq --arg wrong "$bridge_head" '.object.sha = $wrong' \
+  "$bridge_tmp/group-ref-good.json" > "$bridge_tmp/group-ref-after.json"
+if ! run_bridge_fixture && [ -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'live merge-group ref changed during evaluation' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: merge-group ref drift after policy evaluation cannot inherit the earlier verdict"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: post-predicate merge-group ref drift was not rejected" >&2
+fi
+: > "$bridge_tmp/group-ref-after.json"
+
+jq '.status = "diverged"' "$bridge_tmp/compare-captured-entry-good.json" \
+  > "$bridge_tmp/compare-captured-entry.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'captured base to queue entry base is not an intact ancestor lineage' \
+     "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: an unrelated queue-entry base cannot inherit a released generation"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: unrelated queue-entry base reached merge-group policy predicates" >&2
+fi
+cp "$bridge_tmp/compare-captured-entry-good.json" \
+  "$bridge_tmp/compare-captured-entry.json"
+
+jq --arg wrong "$bridge_captured" '.merge_base_commit.sha = $wrong' \
+  "$bridge_tmp/compare-entry-event-good.json" \
+  > "$bridge_tmp/compare-entry-event.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'queue entry base to event base is not an intact ancestor lineage' \
+     "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: an unrelated merge-group base cannot inherit a released queue entry"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: unrelated merge-group base reached merge-group policy predicates" >&2
+fi
+cp "$bridge_tmp/compare-entry-event-good.json" \
+  "$bridge_tmp/compare-entry-event.json"
+
+jq '.data.repository.mergeQueue.configuration.mergeMethod = "MERGE"' \
+  "$bridge_tmp/queue-good.json" > "$bridge_tmp/queue.json"
+jq '
+  .data.repository.implicitQueue.configuration.mergeMethod = "MERGE" |
+  .data.repository.explicitQueue.configuration.mergeMethod = "MERGE"
+' "$bridge_tmp/rules-good.json" > "$bridge_tmp/rules.json"
+: > "$bridge_tmp/queue-after.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'not backed by one intact intent/claim lineage' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: queue merge-method drift cannot reuse a release captured for another method"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: incompatible queue merge method reached merge-group policy predicates" >&2
+fi
+cp "$bridge_tmp/queue-good.json" "$bridge_tmp/queue.json"
+cp "$bridge_tmp/rules-good.json" "$bridge_tmp/rules.json"
+
+bridge_wrong_claim=$(printf '%s' "$bridge_claim" | jq -cS \
+  --arg wrong "$bridge_entry_base" '.captured_base = $wrong')
+bridge_wrong_c_comment=$(bridge_marker 102 nathanjohnpayne "$bridge_wrong_claim")
+jq -cn --argjson i "$bridge_i_comment" --argjson c "$bridge_wrong_c_comment" \
+  --argjson r "$bridge_r_comment" '[$i,$c,$r]' > "$bridge_tmp/comments.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'not backed by one intact intent/claim lineage' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: queue claim and release must preserve the same captured-base origin"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: queue release accepted a claim from a different captured-base lineage" >&2
+fi
+
+bridge_custom_intent=$(printf '%s' "$bridge_intent" | jq -cS \
+  '.commit_headline = "custom queue headline"')
+bridge_custom_i_comment=$(bridge_marker 101 nathanjohnpayne "$bridge_custom_intent")
+jq -cn --argjson i "$bridge_custom_i_comment" --argjson c "$bridge_c_comment" \
+  --argjson r "$bridge_r_comment" '[$i,$c,$r]' > "$bridge_tmp/comments.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'not backed by one intact intent/claim lineage' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: custom commit messages cannot pass through queue release metadata"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: custom commit message reached merge-group policy predicates" >&2
+fi
+
+jq -cn --argjson i "$bridge_i_comment" --argjson c "$bridge_c_comment" '[$i,$c]' \
+  > "$bridge_tmp/comments.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'no unique author-authored queue-released marker' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: missing release fails before every required-check predicate"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: missing release did not fail closed before policy evaluation" >&2
+fi
+
+jq -cn --argjson i "$bridge_i_comment" --argjson c "$bridge_c_comment" \
+  --argjson r "$bridge_r_comment" --argjson x "$bridge_x_comment" '[$i,$c,$r,$x]' \
+  > "$bridge_tmp/comments.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'not backed by one intact intent/claim lineage' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: protective revocation invalidates a released generation before bridge success"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: protective revocation did not invalidate the released generation" >&2
+fi
+
+jq -cn --argjson i "$bridge_i_comment" --argjson c "$bridge_c_comment" \
+  --argjson r "$bridge_r_comment" '[$i,$c,$r]' > "$bridge_tmp/comments.json"
+jq '.data.repository.mergeQueue.entries.nodes[0].id = "OTHER"' \
+  "$bridge_tmp/queue-good.json" > "$bridge_tmp/queue-after.json"
+cp "$bridge_tmp/queue-good.json" "$bridge_tmp/queue.json"
+if ! run_bridge_fixture && [ -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'queue entry, topology, or live main changed during evaluation' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: queue-entry drift after policy evaluation cannot inherit the earlier verdict"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: post-predicate queue-entry drift was not rejected" >&2
+fi
+
+jq '.data.repository.mergeQueue.entries.nodes[0].state = "UNMERGEABLE"' \
+  "$bridge_tmp/queue-good.json" > "$bridge_tmp/queue.json"
+: > "$bridge_tmp/queue-after.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'singleton ALLGREEN topology' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: unmergeable queue entries cannot reach merge-group policy predicates"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: unmergeable queue entry was accepted as a safe live state" >&2
+fi
+
+jq '.data.repository.mergeQueue.entries.nodes[0].jump = true' \
+  "$bridge_tmp/queue-good.json" > "$bridge_tmp/queue.json"
+: > "$bridge_tmp/queue-after.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'singleton ALLGREEN topology' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a jumped queue entry cannot reuse non-jump release authority"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: jumped queue entry reached merge-group policy predicates" >&2
+fi
+
+cp "$bridge_tmp/queue-good.json" "$bridge_tmp/queue.json"
+printf '%s\n' '[{"name":"human-hold"}]' > "$bridge_tmp/labels.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'native arm, or blocking-label state is not queue-safe' \
+     "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a blocking label invalidates release before policy predicates"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: blocking label reached merge-group policy predicates" >&2
+fi
+printf '%s\n' '[]' > "$bridge_tmp/labels.json"
+
+jq '
+  .data.repository.pullRequest.timelineItems.totalCount = 2 |
+  .data.repository.pullRequest.timelineItems.nodes += [{
+    __typename:"LabeledEvent",id:"LABEL1",
+    createdAt:"2026-08-31T00:00:01Z",actor:{login:"reviewer"},
+    label:{name:"human-hold"}}
+  ]
+' "$bridge_tmp/timeline-good.json" > "$bridge_tmp/timeline.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && [ "$(jq 'length' "$bridge_tmp/labels.json")" -eq 0 ] \
+   && grep -Fq 'blocking label or different auto-merge event superseded' \
+     "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a transient post-arm hold remains durable after the live label is removed"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: add/remove hold history did not consume the released generation" >&2
+fi
+cp "$bridge_tmp/timeline-good.json" "$bridge_tmp/timeline.json"
+
+jq '
+  .data.repository.pullRequest.timelineItems.totalCount = 2 |
+  .data.repository.pullRequest.timelineItems.nodes += [{
+    __typename:"LabeledEvent",id:"LABEL2",
+    createdAt:"2026-08-31T00:00:00Z",actor:{login:"reviewer"},
+    label:{name:"needs-external-review"}}
+  ]
+' "$bridge_tmp/timeline-good.json" > "$bridge_tmp/timeline.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'blocking label or different auto-merge event superseded' \
+     "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: same-time needs-external-review after the source arm durably revokes it"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: same-time blocking label did not consume the released generation" >&2
+fi
+cp "$bridge_tmp/timeline-good.json" "$bridge_tmp/timeline.json"
+
+jq '
+  .data.repository.pullRequest.timelineItems.totalCount = 2 |
+  .data.repository.pullRequest.timelineItems.nodes += [{
+    __typename:"AutoMergeEnabledEvent",id:"AUTO2",
+    createdAt:"2026-08-31T00:00:00Z",actor:{login:"nathanjohnpayne"},
+    enabler:{login:"nathanjohnpayne"}}
+  ]
+' "$bridge_tmp/timeline-good.json" > "$bridge_tmp/timeline.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'blocking label or different auto-merge event superseded' \
+     "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a later same-second native re-arm cannot reuse the released source event"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: later auto-merge-enabled event did not supersede the release" >&2
+fi
+cp "$bridge_tmp/timeline-good.json" "$bridge_tmp/timeline.json"
+
+jq '
+  .data.repository.pullRequest.timelineItems.totalCount = 2 |
+  .data.repository.pullRequest.timelineItems.nodes += [{
+    __typename:"LabeledEvent",id:"LABEL3",
+    createdAt:"2026-08-31T00:00:03Z",actor:{login:"reviewer"},
+    label:{name:"policy-violation"}}
+  ]
+' "$bridge_tmp/timeline-good.json" > "$bridge_tmp/timeline-after.json"
+if ! run_bridge_fixture && [ -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'superseded the released source arm during evaluation' \
+     "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a transient hold arriving during evaluation cannot inherit the earlier predicates"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: post-predicate transient hold was not rejected by the timeline reread" >&2
+fi
+: > "$bridge_tmp/timeline-after.json"
+
+jq '.auto_merge = {enabled_at:"2026-08-31T00:00:04Z"}' \
+  "$bridge_tmp/pr-good.json" > "$bridge_tmp/pr.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'native arm, or blocking-label state is not queue-safe' \
+     "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a resurrected native arm invalidates release before policy predicates"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: live native arm reached merge-group policy predicates" >&2
+fi
+cp "$bridge_tmp/pr-good.json" "$bridge_tmp/pr.json"
+
+jq '.data.repository.owner.__typename = "User"' \
+  "$bridge_tmp/queue-good.json" > "$bridge_tmp/queue.json"
+: > "$bridge_tmp/queue-after.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'singleton ALLGREEN topology' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: a user-owned repository cannot claim organization-only merge-queue eligibility"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: user-owned repository reached merge-group policy predicates" >&2
+fi
+
+jq '.data.repository.mergeQueue.entries.nodes[0].pullRequest.stack = {id:"STACK"}' \
+  "$bridge_tmp/queue-good.json" > "$bridge_tmp/queue.json"
+: > "$bridge_tmp/queue-after.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'singleton ALLGREEN topology' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: stacked pull requests cannot spend standalone queue authorization"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: stacked pull request reached merge-group policy predicates" >&2
+fi
+
+jq '.data.repository.mergeQueue.configuration.maximumEntriesToBuild = 2' \
+  "$bridge_tmp/queue-good.json" > "$bridge_tmp/queue.json"
+: > "$bridge_tmp/queue-after.json"
+if ! run_bridge_fixture && [ ! -s "$bridge_tmp/gates.log" ] \
+   && grep -Fq 'singleton ALLGREEN topology' "$bridge_tmp/err"; then
+  pass=$((pass + 1))
+  echo "  PASS: multi-entry build topology cannot reuse singleton authorization"
+else
+  fail=$((fail + 1))
+  echo "  FAIL: incompatible queue topology reached policy predicates" >&2
+fi
+rm -rf "$bridge_tmp"
+trap - EXIT
+
+echo
 echo "agent-review.yml whole-file YAML parse (#754)"
 
 # Everything above exercises agent-review.yml's CONTENT (extracted blocks,
@@ -1588,6 +2953,26 @@ elif python3 -c "import yaml" >/dev/null 2>&1; then
   fi
 else
   echo "  SKIP: no YAML parser available (install yq or PyYAML for this check)"
+fi
+
+if command -v yq >/dev/null 2>&1; then
+  if yq eval '.' "$bridge_workflow" >/dev/null 2>&1; then
+    pass=$((pass + 1))
+    echo "  PASS: merge-group-required-checks.yml parses as YAML (via yq)"
+  else
+    fail=$((fail + 1))
+    echo "  FAIL: merge-group-required-checks.yml is not valid YAML (per yq)" >&2
+  fi
+elif python3 -c "import yaml" >/dev/null 2>&1; then
+  if python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1]))' "$bridge_workflow" 2>/dev/null; then
+    pass=$((pass + 1))
+    echo "  PASS: merge-group-required-checks.yml parses as YAML (via python+PyYAML)"
+  else
+    fail=$((fail + 1))
+    echo "  FAIL: merge-group-required-checks.yml is not valid YAML (per python+PyYAML)" >&2
+  fi
+else
+  echo "  SKIP: no YAML parser available for merge-group-required-checks.yml"
 fi
 
 echo

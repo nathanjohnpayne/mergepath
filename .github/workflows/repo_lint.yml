@@ -49,6 +49,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: "17 7 * * *"
   workflow_dispatch:

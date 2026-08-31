@@ -301,9 +301,11 @@ else
      && [ "$merge_step_index" -gt "$wait_step_index" ] \
      && grep -Fq 'if [ ! -f scripts/workflow/approval-merge-continuation.sh ]; then' <<<"$merge_step" \
      && grep -Fq 'APPROVAL_PROTECTIVE_RETRACTION_V2' <<<"$merge_step" \
-     && grep -Fq 'GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh' <<<"$merge_step" \
+     && grep -Fq 'GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_DEFER_AUTHORIZED_ARM=1' <<<"$merge_step" \
      && grep -Fq 'MERGEPATH_PROTECTIVE_TOKEN="$WORKFLOW_TOKEN"' <<<"$merge_step" \
      && grep -Fq 'if [ "$protective_rc" -eq 0 ]; then' <<<"$merge_step" \
+     && grep -Fq 'elif [ "$protective_rc" -eq 5 ]; then' <<<"$merge_step" \
+     && grep -Fq 'the #1058 freshness owner will continue it' <<<"$merge_step" \
      && [ -n "$merge_protect_line" ] && [ -n "$merge_continue_line" ] \
      && [ "$merge_protect_line" -lt "$merge_continue_line" ] \
      && grep -Fq 'approval-merge-continuation.sh "$PR_NUMBER" "$REPO"' <<<"$merge_step"; then

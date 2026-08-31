@@ -26,7 +26,7 @@ on:
   # `workflow_run.pull_requests` array. `reopened` covers a reopen with the
   # label still present. The `unlabeled`-self-fire guard below still applies.
   pull_request_target:
-    types: [synchronize, edited, reopened, labeled, unlabeled]
+    types: [synchronize, edited, reopened, labeled, unlabeled, auto_merge_enabled]
   pull_request_review:
     types: [submitted]
   # workflow_run fires on completion of OTHER workflows. We target
@@ -144,6 +144,306 @@ permissions:
   security-events: read
 
 jobs:
+  armed-base-freshness:
+    name: Reconcile armed PR base freshness
+    if: |
+      github.event_name == 'schedule' ||
+      (
+        github.event_name == 'pull_request_target' &&
+        (
+          github.event.action == 'auto_merge_enabled' ||
+          github.event.action == 'labeled'
+        )
+      )
+    runs-on: ubuntu-latest
+    # One owner for arm events and the scheduled backstop. A repository-wide
+    # group is intentionally broader than a PR-specific group: the schedule
+    # enumerates several PRs inside one job, so every possible queue mutation
+    # must remain serial with every event-driven request. Pending work may wait
+    # but is never cancelled and replayed around an outcome-unknown mutation.
+    concurrency:
+      group: armed-base-freshness-${{ github.repository }}
+      cancel-in-progress: false
+    # Job-level permissions replace the broader workflow map. The author PAT
+    # owns reads and queue enrollment. github.token is used only for durable
+    # revocation, protective disarm, and feedback-accounting reads.
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: write
+      security-events: read
+    steps:
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Reconcile one-shot armed base freshness
+        env:
+          # The external author token is deliberate: only the governing author
+          # identity may capture the native arm and enroll its exact head.
+          GH_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}
+          MERGEPATH_PROTECTIVE_TOKEN: ${{ github.token }}
+          # approval-merge-continuation.sh routes only feedback accounting
+          # through this job-scoped token so security-events:read is available.
+          ACCOUNTING_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # armed-base-freshness.sh already captured and retracted the native
+          # arm before continuation evaluates the durable one-shot intent.
+          MERGEPATH_PROTECTIVE_RETRACTION_DONE: "1"
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          source scripts/lib/gh-retry-helpers.sh
+          if [ ! -f scripts/workflow/armed-base-freshness.sh ] \
+             || [ ! -f scripts/workflow/approval-merge-continuation.sh ]; then
+            echo "::error::Armed base-freshness or approval-continuation helper is unavailable on the trusted default branch."
+            exit 1
+          fi
+          author_token_available=true
+          if [ -z "${GH_TOKEN:-}" ]; then
+            author_token_available=false
+            echo "::error::AUTHOR_MERGE_TOKEN is not configured; this pass will only retract native arms with the protective workflow token."
+          elif ! GH_TOKEN="$GH_TOKEN" gh api user --jq .login >/dev/null 2>&1; then
+            author_token_available=false
+            echo "::error::AUTHOR_MERGE_TOKEN cannot authenticate; this pass will only retract native arms with the protective workflow token."
+          fi
+          if [ -z "${MERGEPATH_PROTECTIVE_TOKEN:-}" ]; then
+            echo "::error::The protective workflow token is unavailable."
+            exit 1
+          fi
+
+          protective_retract() {
+            local pr="$1" expected_generation="${2:-}" cleanup_native="${3:-1}"
+            local status status_rc=0 revoke_rc=0 cleanup_rc=0
+            if [ -z "$expected_generation" ]; then
+              set +e
+              status=$(GH_TOKEN="$MERGEPATH_PROTECTIVE_TOKEN" \
+                bash scripts/workflow/armed-base-freshness.sh --status "$pr" "$REPO")
+              status_rc=$?
+              set -e
+              if [ "$status_rc" -eq 0 ]; then
+                expected_generation=$(printf '%s' "$status" | jq -r '.generation // ""')
+              fi
+            fi
+            if [ -n "$expected_generation" ]; then
+              set +e
+              GH_TOKEN="$MERGEPATH_PROTECTIVE_TOKEN" \
+                bash scripts/workflow/armed-base-freshness.sh \
+                  --protective-revoke "$pr" "$expected_generation" \
+                  "protective fallback before native-arm cleanup" "$REPO"
+              revoke_rc=$?
+              set -e
+            fi
+            if [ "$cleanup_native" = "1" ]; then
+              set +e
+              GH_TOKEN="$MERGEPATH_PROTECTIVE_TOKEN" \
+                MERGEPATH_DEFER_AUTHORIZED_ARM=0 \
+                bash scripts/workflow/approval-merge-continuation.sh \
+                  --retract-unsafe-only "$pr" "$REPO"
+              cleanup_rc=$?
+              set -e
+            fi
+            [ "$status_rc" -eq 0 ] || return "$status_rc"
+            [ "$revoke_rc" -eq 0 ] || return "$revoke_rc"
+            return "$cleanup_rc"
+          }
+
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            # Complete pagination, deliberately without an approval or label
+            # filter. Enumeration uses the independent workflow token so an
+            # expired, wrong, or repo-blind author PAT cannot hide armed PRs
+            # from the protective path.
+            if ! prs=$(GH_TOKEN="$MERGEPATH_PROTECTIVE_TOKEN" with_gh_retry gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].number'); then
+              echo "::error::Could not enumerate every open PR for armed base-freshness reconciliation."
+              exit 1
+            fi
+          else
+            if ! [[ "${EVENT_PR:-}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::auto_merge_enabled event did not carry a valid PR number."
+              exit 1
+            fi
+            prs=$EVENT_PR
+          fi
+
+          if [ -z "$prs" ]; then
+            echo "No open PRs require armed base-freshness reconciliation."
+            exit 0
+          fi
+
+          had_infra_error=0
+          while IFS= read -r PR; do
+            [ -n "$PR" ] || continue
+            echo "::group::Reconcile armed base freshness for PR #$PR"
+            if [ "$EVENT_NAME" = "pull_request_target" ] \
+               && [ "${EVENT_ACTION:-}" = "labeled" ]; then
+              case "${EVENT_LABEL:-}" in
+                human-hold|needs-external-review|needs-human-review|policy-violation) ;;
+                *)
+                  echo "Label event '${EVENT_LABEL:-unknown}' is not a terminal armed-generation blocker."
+                  echo "::endgroup::"
+                  continue
+                  ;;
+              esac
+              set +e
+              label_status=$(GH_TOKEN="$MERGEPATH_PROTECTIVE_TOKEN" \
+                bash scripts/workflow/armed-base-freshness.sh --status "$PR" "$REPO")
+              label_status_rc=$?
+              set -e
+              if [ "$label_status_rc" -ne 0 ]; then
+                echo "::error::Could not read armed generation for blocking-label event on PR #$PR."
+                had_infra_error=1
+                label_generation=""
+              else
+                label_generation=$(printf '%s' "$label_status" | jq -r '.generation // ""')
+              fi
+              if [ -n "$label_generation" ]; then
+                set +e
+                GH_TOKEN="$MERGEPATH_PROTECTIVE_TOKEN" \
+                  bash scripts/workflow/armed-base-freshness.sh \
+                    --protective-revoke-label "$PR" "$label_generation" \
+                    "$EVENT_LABEL" "$REPO"
+                label_revoke_rc=$?
+                set -e
+                case "$label_revoke_rc" in
+                  0) echo "Blocking-label history terminally revoked generation $label_generation on PR #$PR." ;;
+                  4) echo "Blocking-label event does not bind the current generation on PR #$PR; no marker authority was changed." ;;
+                  *)
+                    echo "::error::Blocking-label history revocation failed rc=$label_revoke_rc on PR #$PR."
+                    had_infra_error=1
+                    ;;
+                esac
+              else
+                echo "Blocking-label event predates any captured generation on PR #$PR."
+              fi
+              # Marker authority and the live native arm are independent race
+              # surfaces. Re-read the complete live labels after marker
+              # revocation and retract only if the blocker is still present;
+              # a removed stale label leaves a later eligible re-arm intact.
+              set +e
+              GH_TOKEN="$MERGEPATH_PROTECTIVE_TOKEN" \
+                MERGEPATH_DEFER_AUTHORIZED_ARM=1 \
+                bash scripts/workflow/approval-merge-continuation.sh \
+                  --retract-unsafe-only "$PR" "$REPO"
+              label_cleanup_rc=$?
+              set -e
+              case "$label_cleanup_rc" in
+                0) echo "Blocking-label live-arm safety pass completed for PR #$PR." ;;
+                5) echo "No live prohibitive blocker required retraction; an eligible arm was preserved on PR #$PR." ;;
+                *)
+                  echo "::error::Blocking-label live-arm safety pass failed rc=$label_cleanup_rc on PR #$PR."
+                  had_infra_error=1
+                  ;;
+              esac
+              echo "::endgroup::"
+              continue
+            fi
+            if [ "$author_token_available" != "true" ]; then
+              set +e
+              protective_retract "$PR"
+              protective_rc=$?
+              set -e
+              if [ "$protective_rc" -eq 0 ]; then
+                echo "::error::AUTHOR_MERGE_TOKEN is missing; protective retraction completed for PR #$PR, but armed reconciliation is disabled."
+              else
+                echo "::error::AUTHOR_MERGE_TOKEN is missing and protective retraction failed rc=$protective_rc on PR #$PR."
+              fi
+              had_infra_error=1
+              echo "::endgroup::"
+              continue
+            fi
+            set +e
+            reconcile_output=$(bash scripts/workflow/armed-base-freshness.sh --reconcile "$PR" "$REPO")
+            reconcile_rc=$?
+            set -e
+            [ -z "$reconcile_output" ] || printf '%s\n' "$reconcile_output"
+            reconcile_generation=$(printf '%s' "$reconcile_output" | jq -r '.generation // ""' 2>/dev/null || true)
+            case "$reconcile_rc" in
+              0) ;;
+              4) echo "PR #$PR has no actionable base-freshness transition on this pass." ;;
+              6)
+                echo "::error::PR #$PR has an outcome-unknown native-arm retraction. It was left untouched for manual recovery; no protective retry was attempted."
+                had_infra_error=1
+                echo "::endgroup::"
+                continue
+                ;;
+              *)
+                echo "::error::Armed base-freshness reconciliation failed rc=$reconcile_rc on PR #$PR."
+                set +e
+                protective_retract "$PR" "$reconcile_generation"
+                protective_rc=$?
+                set -e
+                if [ "$protective_rc" -eq 0 ]; then
+                  echo "::error::Protective fallback retraction completed for PR #$PR after the author-token reconciliation failure."
+                else
+                  echo "::error::Protective fallback retraction also failed rc=$protective_rc on PR #$PR."
+                fi
+                had_infra_error=1
+                echo "::endgroup::"
+                continue
+                ;;
+            esac
+
+            # A released generation that became terminal before bridge
+            # authorization gets an exact-generation revocation before any
+            # native-arm fallback. The required bridge then fails the group,
+            # which makes GitHub eject the entry without a racy PR-ID-only
+            # dequeue mutation. After bridge success GitHub may already have
+            # crossed its merge linearization point.
+            if printf '%s' "$reconcile_output" | jq -e \
+              '.terminal == true and .queueReleased == true and .protectiveRevocation == null' \
+              >/dev/null 2>&1; then
+              set +e
+              protective_retract "$PR" "$reconcile_generation" 0
+              protective_rc=$?
+              set -e
+              if [ "$protective_rc" -eq 0 ]; then
+                echo "Released terminal queue generation was protectively revoked for PR #$PR; the required bridge will fail and eject it."
+              else
+                echo "::error::Released terminal queue cleanup failed rc=$protective_rc on PR #$PR; no later cleanup mutation was attempted."
+                had_infra_error=1
+              fi
+              echo "::endgroup::"
+              continue
+            fi
+
+            # Both rc=0 and the helper's sound rc=4 no-op class continue here.
+            # --armed-intent rereads durable status and either advances the
+            # current generation or harmlessly returns its own not-ready rc=4.
+            set +e
+            bash scripts/workflow/approval-merge-continuation.sh --armed-intent "$PR" "$REPO"
+            continuation_rc=$?
+            set -e
+            case "$continuation_rc" in
+              0) ;;
+              4) echo "PR #$PR has no ready armed intent; a later event or sweep will re-evaluate it." ;;
+              6)
+                echo "::error::PR #$PR has an outcome-unknown native-arm cleanup during armed continuation. The prior generation is terminal; no protective retry was attempted."
+                had_infra_error=1
+                ;;
+              *)
+                echo "::error::Armed-intent continuation failed rc=$continuation_rc on PR #$PR."
+                set +e
+                protective_retract "$PR" "$reconcile_generation"
+                protective_rc=$?
+                set -e
+                if [ "$protective_rc" -eq 0 ]; then
+                  echo "::error::Protective fallback retraction completed for PR #$PR after the author-token continuation failure."
+                else
+                  echo "::error::Protective fallback retraction also failed rc=$protective_rc on PR #$PR."
+                fi
+                had_infra_error=1
+                ;;
+            esac
+            echo "::endgroup::"
+          done <<<"$prs"
+          exit "$had_infra_error"
+
   evaluate-and-clear:
     name: Re-evaluate codex-review-check gate
     runs-on: ubuntu-latest
@@ -156,6 +456,10 @@ jobs:
     # extra checkout-only no-op job.
     if: |
       github.event_name != 'schedule' &&
+      !(
+        github.event_name == 'pull_request_target' &&
+        github.event.action == 'auto_merge_enabled'
+      ) &&
       !(
         github.event_name == 'pull_request_target' &&
         github.event.action == 'unlabeled' &&
@@ -342,10 +646,16 @@ jobs:
                   continue
                 fi
                 set +e
-                GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh \
+                GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_DEFER_AUTHORIZED_ARM=1 \
+                  bash scripts/workflow/approval-merge-continuation.sh \
                   --retract-unsafe-only "$PR" "$REPO"
                 protective_rc=$?
                 set -e
+                if [ "$protective_rc" -eq 5 ]; then
+                  echo "::notice::PR #$PR has an authorized owner arm; leaving needs-external-review in place until the #1058 freshness owner captures it."
+                  echo "::endgroup::"
+                  continue
+                fi
                 if [ "$protective_rc" -ne 0 ]; then
                   echo "::error::Protective retraction failed rc=$protective_rc; refusing to remove needs-external-review from PR #$PR."
                   had_infra_error=1
@@ -486,10 +796,14 @@ jobs:
                 ;;
             esac
             set +e
-            GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh \
+            GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_DEFER_AUTHORIZED_ARM=1 \
+              bash scripts/workflow/approval-merge-continuation.sh \
               --retract-unsafe-only "$PR" "$REPO"
             protective_rc=$?
-            if [ "$protective_rc" -eq 0 ] && [ -z "${AUTHOR_TOKEN:-}" ]; then
+            if [ "$protective_rc" -eq 5 ]; then
+              echo "::notice::PR #$PR has an authorized owner arm; the #1058 freshness owner will continue it."
+              rc=0
+            elif [ "$protective_rc" -eq 0 ] && [ -z "${AUTHOR_TOKEN:-}" ]; then
               echo "::notice::AUTHOR_MERGE_TOKEN is not configured; protective retraction completed but author-token continuation remains disabled."
               rc=0
             elif [ "$protective_rc" -eq 0 ]; then
@@ -775,10 +1089,16 @@ jobs:
                   continue
                 fi
                 set +e
-                GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh \
+                GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_DEFER_AUTHORIZED_ARM=1 \
+                  bash scripts/workflow/approval-merge-continuation.sh \
                   --retract-unsafe-only "$PR" "$REPO"
                 protective_rc=$?
                 set -e
+                if [ "$protective_rc" -eq 5 ]; then
+                  echo "::notice::PR #$PR has an authorized owner arm; leaving needs-external-review in place until the #1058 freshness owner captures it."
+                  echo "::endgroup::"
+                  continue
+                fi
                 if [ "$protective_rc" -ne 0 ]; then
                   echo "::error::Protective retraction failed rc=$protective_rc; refusing to remove needs-external-review from PR #$PR."
                   had_infra_error=1
@@ -894,10 +1214,14 @@ jobs:
           while IFS= read -r PR; do
             [ -n "$PR" ] || continue
             set +e
-            GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh \
+            GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_DEFER_AUTHORIZED_ARM=1 \
+              bash scripts/workflow/approval-merge-continuation.sh \
               --retract-unsafe-only "$PR" "$REPO"
             protective_rc=$?
-            if [ "$protective_rc" -eq 0 ] && [ -z "${AUTHOR_TOKEN:-}" ]; then
+            if [ "$protective_rc" -eq 5 ]; then
+              echo "::notice::PR #$PR has an authorized owner arm; the #1058 freshness owner will continue it."
+              rc=0
+            elif [ "$protective_rc" -eq 0 ] && [ -z "${AUTHOR_TOKEN:-}" ]; then
               echo "::notice::AUTHOR_MERGE_TOKEN is not configured; protective retraction completed but scheduled author-token continuation remains disabled."
               rc=0
             elif [ "$protective_rc" -eq 0 ]; then

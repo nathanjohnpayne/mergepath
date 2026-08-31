@@ -599,6 +599,19 @@ paths:
   - path: scripts/lib/blocking-labels.sh
     type: canonical
     consumers: all
+  # Shared append-only marker envelope decoder for #1058. Both the author
+  # controller and the independent merge-group bridge hard-source it.
+  - path: scripts/lib/armed-base-marker-envelope.sh
+    type: canonical
+    consumers: all
+  # Read-only organization/queue/classic-protection topology proof shared by
+  # queue admission and merge-group authorization. Requires the fail-closed
+  # paginated LIST reader before either caller sources this library.
+  - path: scripts/lib/merge-queue-protection.sh
+    type: canonical
+    consumers: all
+    requires:
+      - "scripts/lib/gh-api-array.sh"
   - path: scripts/lib/repo-lint-check-selection.sh
     type: canonical
     consumers: all
@@ -632,6 +645,7 @@ paths:
     requires:
       - "scripts/lib/blocking-labels.sh"
       - "scripts/lib/review-policy-scalar.sh"
+      - "scripts/workflow/armed-base-freshness.sh"
   - path: tests/test_approval_independence_check.sh
     # Adversarial public-seam coverage for the #1094 last-moment live body,
     # latest-state review pagination, exact-head, and fail-closed contracts.
@@ -1480,12 +1494,33 @@ paths:
     requires:
       - "scripts/lib/gh-retry-helpers.sh"
       - "scripts/lib/blocking-labels.sh"
+      - "scripts/workflow/armed-base-freshness.sh"
       - "scripts/workflow/approval-merge-continuation.sh"
       - "scripts/workflow/report-approval-continuation-failures.sh"
       - "scripts/merge-clearance-gate.sh"
       - "scripts/codex-review-check.sh"
       - "scripts/review-feedback-accounting.sh"
       - "scripts/resolve-pr-threads.sh"
+  # Required #1058 synthetic-head bridge. The workflow runs the trusted
+  # evaluator from the event's exact base and republishes the five PR-metadata
+  # contexts; canonical repo-lint independently produces `lint` on merge_group.
+  - path: .github/workflows/merge-group-required-checks.yml
+    type: canonical
+    consumers: all
+    requires:
+      - "scripts/workflow/merge-group-required-checks.sh"
+      - "scripts/lib/armed-base-marker-envelope.sh"
+      - "scripts/lib/gh-api-array.sh"
+      - "scripts/lib/blocking-labels.sh"
+      - "scripts/lib/merge-queue-protection.sh"
+      - "scripts/lib/review-policy-scalar.sh"
+      - "scripts/validate-pr-body.sh"
+      - "scripts/review-feedback-accounting.sh"
+      - "scripts/resolve-pr-threads.sh"
+      - "scripts/coderabbit-severity-gate.sh"
+      - "scripts/codex-p1-gate.sh"
+      - "scripts/merge-clearance-gate.sh"
+      - "scripts/workflow/approval-independence-check.sh"
   - path: scripts/workflow/report-approval-continuation-failures.sh
     type: canonical
     consumers: all
@@ -1787,6 +1822,8 @@ paths:
       - "scripts/lib/gh-api-array.sh"             # #1094, final live review pagination
       - "scripts/lib/reviewers-helpers.sh"        # #1094, governing reviewer allow-list
       - "scripts/lib/blocking-labels.sh"          # #1094, final mutable label recheck
+      - "scripts/lib/armed-base-marker-envelope.sh" # #1058, durable queue-generation state
+      - "scripts/lib/merge-queue-protection.sh"   # #1058, shared queue/topology proof
       - "scripts/self-approval-detector.cjs"      # #1094, canonical final independence decision
       - "scripts/merge-clearance-gate.sh"         # #1094, shared Phase 4 requiredness query
 

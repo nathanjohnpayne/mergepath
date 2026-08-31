@@ -1872,19 +1872,31 @@ jobs:
           # readiness validation"; it never authorizes a merge mutation.
           echo "auto_arm_allowed=false" >> "$GITHUB_OUTPUT"
           if ! pr_state=$(gh pr view "$PR_NUMBER" --repo "$REPO" \
-            --json author,autoMergeRequest,url,headRefOid,baseRefName,baseRefOid); then
+            --json state,isDraft,author,autoMergeRequest,url,headRefOid,baseRefName,baseRefOid,isCrossRepository); then
             echo "::error::Could not read live PR author or auto-merge state."
             exit 1
           fi
           if ! jq -e '
             type == "object" and
+            (.state | type == "string" and length > 0) and
+            (.isDraft | type == "boolean") and
             (.author.login | type == "string" and length > 0) and
+            (.isCrossRepository | type == "boolean") and
             (.url | type == "string" and length > 0) and
             (.headRefOid | type == "string" and length > 0) and
             (.baseRefName | type == "string" and length > 0) and
             (.baseRefOid | type == "string" and length > 0) and
             has("autoMergeRequest") and
-            ((.autoMergeRequest == null) or (.autoMergeRequest | type == "object"))
+            ((.autoMergeRequest == null) or
+              ((.autoMergeRequest.enabledAt | type == "string" and length > 0) and
+               (.autoMergeRequest.enabledBy.login | type == "string" and length > 0) and
+               (.autoMergeRequest.mergeMethod == "MERGE" or
+                .autoMergeRequest.mergeMethod == "SQUASH" or
+                .autoMergeRequest.mergeMethod == "REBASE") and
+               ((.autoMergeRequest.commitHeadline == null) or
+                (.autoMergeRequest.commitHeadline | type == "string")) and
+               ((.autoMergeRequest.commitBody == null) or
+                (.autoMergeRequest.commitBody | type == "string"))))
           ' >/dev/null 2>&1 <<<"$pr_state"; then
             echo "::error::Live PR author or auto-merge metadata is malformed."
             exit 1
@@ -1893,12 +1905,51 @@ jobs:
           live_head=$(jq -r '.headRefOid' <<<"$pr_state")
           live_base_ref=$(jq -r '.baseRefName' <<<"$pr_state")
           live_base_sha=$(jq -r '.baseRefOid' <<<"$pr_state")
+          # `gh pr view --json labels` is not a complete-label authority. Read
+          # every REST page so a page-two human or policy stop cannot preserve
+          # a live arm. Any unreadable or malformed response deliberately
+          # makes the arm unclassified and therefore retractable below.
+          if ! raw_labels=$(gh api --paginate \
+            "repos/$REPO/issues/$PR_NUMBER/labels?per_page=100"); then
+            echo "::warning::Could not read the complete live label set; treating the auto-merge arm as unclassified."
+            AUTHOR_IDENTITY=""
+            labels_json='[]'
+          elif ! labels_json=$(printf '%s' "$raw_labels" | jq -cse '
+            (add // []) as $labels |
+            select($labels | type == "array") |
+            select(all($labels[]?; .name | type == "string" and length > 0)) |
+            [$labels[] | {name:.name}]
+          '); then
+            echo "::warning::The complete live label set is malformed; treating the auto-merge arm as unclassified."
+            AUTHOR_IDENTITY=""
+            labels_json='[]'
+          fi
           if [ "${SNAPSHOT_CURRENT:-}" != "true" ] \
             || [ "$live_head" != "${EVENT_HEAD:-}" ] \
             || [ "$live_base_ref" != "${EVENT_BASE_REF:-}" ] \
             || [ "$live_base_sha" != "${EVENT_BASE_SHA:-}" ]; then
             echo "::warning::The event head/base is stale or unclassified; treating the live auto-merge arm as unclassified."
             AUTHOR_IDENTITY=""
+          fi
+          # #1058 gives one trusted default-branch owner sole custody of an
+          # explicit governing-author arm. Preserve only an exact live-event,
+          # live-policy arm with no human/policy stop; the owner independently
+          # captures, retracts, and authenticates it before doing anything.
+          # This first-rollout-safe step deliberately does not call the new
+          # helper and never turns the arm into readiness permission here.
+          authorized_enabler=$(jq -r '.autoMergeRequest.enabledBy.login // ""' <<<"$pr_state")
+          blocking_arm_labels=$(jq '[.[]? | select(
+            .name == "human-hold" or
+            .name == "needs-human-review" or
+            .name == "policy-violation"
+          )] | length' <<<"$labels_json")
+          if [ -n "${AUTHOR_IDENTITY:-}" ] \
+            && [ "$native_author" = "$AUTHOR_IDENTITY" ] \
+            && [ "$(jq -r '.isCrossRepository' <<<"$pr_state")" = "false" ] \
+            && [ "$authorized_enabler" = "$AUTHOR_IDENTITY" ] \
+            && [ "$blocking_arm_labels" -eq 0 ]; then
+            echo "Authorized governing-author arm is deferred intact to the #1058 armed base-freshness owner."
+            exit 0
           fi
           if [ -z "${AUTHOR_IDENTITY:-}" ]; then
             if jq -e '.autoMergeRequest == null' >/dev/null <<<"$pr_state"; then
@@ -1912,24 +1963,65 @@ jobs:
               echo "Native non-shared PR is eligible for readiness validation and has no durable arm."
               exit 0
             fi
-            echo "::warning::Native non-shared PR has a head-only durable arm; retracting it pending the #1058 merge-group boundary."
+            echo "::warning::Native non-shared PR has an arm outside the governing-author owner contract; retracting it fail closed."
           elif jq -e '.autoMergeRequest == null' >/dev/null <<<"$pr_state"; then
             echo "Shared-author PR has no auto-merge request to retract; readiness continuation remains disabled."
             exit 0
           fi
           pr_url=$(jq -r '.url' <<<"$pr_state")
+          # disable-auto offers no compare-and-swap. Bracket the mutation with
+          # the complete arm tuple so this older invalidation run cannot
+          # consume a fresh explicit re-arm that appeared during its label and
+          # policy reads.
+          if ! pre_disable=$(gh pr view "$PR_NUMBER" --repo "$REPO" \
+            --json state,isDraft,author,autoMergeRequest,url,headRefOid,baseRefName,baseRefOid,isCrossRepository); then
+            echo "::error::Could not bracket the durable auto-merge request before retraction."
+            exit 1
+          fi
+          arm_signature_filter='{
+            state,
+            isDraft,
+            author: .author.login,
+            isCrossRepository,
+            url,
+            headRefOid,
+            baseRefName,
+            baseRefOid,
+            autoMergeRequest: (if .autoMergeRequest == null then null else {
+              enabledAt: .autoMergeRequest.enabledAt,
+              enabledBy: .autoMergeRequest.enabledBy.login,
+              mergeMethod: .autoMergeRequest.mergeMethod,
+              commitHeadline: .autoMergeRequest.commitHeadline,
+              commitBody: .autoMergeRequest.commitBody
+            } end)
+          }'
+          initial_arm_signature=$(jq -cS "$arm_signature_filter" <<<"$pr_state")
+          pre_disable_signature=$(jq -cS "$arm_signature_filter" <<<"$pre_disable")
+          if [ "$pre_disable_signature" != "$initial_arm_signature" ]; then
+            echo "::error::The live auto-merge tuple changed before retraction; leaving the fresh arm untouched for a new owner pass."
+            exit 1
+          fi
           if ! gh pr merge "$pr_url" --repo "$REPO" --disable-auto; then # NO_BARE_GH_WRITE_EXEMPT: github.token is write-scoped and disable-only cleanup intentionally applies across head drift; tuple readback fails closed
             echo "::error::Could not retract durable auto-merge."
             exit 1
           fi
           if ! readback=$(gh pr view "$PR_NUMBER" --repo "$REPO" \
-            --json author,autoMergeRequest,headRefOid); then
+            --json state,isDraft,author,autoMergeRequest,url,headRefOid,baseRefName,baseRefOid,isCrossRepository); then
             echo "::error::Could not verify durable auto-merge retraction."
             exit 1
           fi
-          if ! jq -e --arg author "$native_author" --arg head "$live_head" '
+          if ! jq -e --arg author "$native_author" --arg head "$live_head" \
+            --arg state "$(jq -r .state <<<"$pr_state")" \
+            --arg base_ref "$live_base_ref" --arg base_sha "$live_base_sha" \
+            --arg url "$pr_url" '
             (.author.login == $author) and
             (.headRefOid == $head) and
+            (.state == $state) and
+            (.isDraft == false) and
+            (.baseRefName == $base_ref) and
+            (.baseRefOid == $base_sha) and
+            (.url == $url) and
+            (.isCrossRepository == false or .isCrossRepository == true) and
             has("autoMergeRequest") and
             .autoMergeRequest == null
           ' >/dev/null 2>&1 <<<"$readback"; then
@@ -1956,7 +2048,8 @@ jobs:
   # enter this job. Every path rechecks the governing author identity, labels,
   # required checks, clearance, accounting, conversations, and live approval
   # independence. The trusted continuation then retracts every durable arm and
-  # reports stable unarmed readiness. #1058 owns the future merge-group boundary.
+  # reports stable unarmed readiness. The dedicated #1058 job separately owns
+  # explicit governing-author arms.
   auto-merge-on-approval:
     needs: [load-config, detect-disagreement, block-self-approval, triage]
     # Job-level override (replaces rather than merges with the workflow
@@ -3201,7 +3294,8 @@ jobs:
           # safety path used by later workflow completions and the sweep. It
           # revalidates the live head, approval, checks, blocking labels,
           # feedback accounting, and unresolved conversations before reporting
-          # readiness. The helper leaves the PR unarmed pending #1058.
+          # readiness. This normal helper path leaves the PR unarmed; the
+          # dedicated #1058 job separately owns explicit author arms.
           if [ ! -f scripts/workflow/approval-merge-continuation.sh ]; then
             echo "::notice::Approval continuation helper is not on the trusted default branch yet; skipping this first-rollout approval event."
             exit 0
@@ -3211,7 +3305,8 @@ jobs:
             exit 0
           fi
           set +e
-          GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh \
+          GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_DEFER_AUTHORIZED_ARM=1 \
+            bash scripts/workflow/approval-merge-continuation.sh \
             --retract-unsafe-only "$PR_NUMBER" "$REPO"
           protective_rc=$?
           if [ "$protective_rc" -eq 0 ]; then
@@ -3219,6 +3314,9 @@ jobs:
               MERGEPATH_PROTECTIVE_RETRACTION_DONE=1 \
               bash scripts/workflow/approval-merge-continuation.sh "$PR_NUMBER" "$REPO"
             rc=$?
+          elif [ "$protective_rc" -eq 5 ]; then
+            echo "::notice::PR #$PR_NUMBER has an authorized owner arm; the #1058 freshness owner will continue it."
+            rc=0
           else
             rc=$protective_rc
           fi
