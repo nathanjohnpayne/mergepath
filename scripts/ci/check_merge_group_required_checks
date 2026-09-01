@@ -1,0 +1,2382 @@
+#!/usr/bin/env bash
+# CI and adversarial regression contract for #1058's merge-queue
+# authorization and trusted merge_group bridge. The live issue acceptance
+# keeps this suite in the existing scripts/ci wrapper rather than adding a
+# separate tests/ surface.
+
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+WORKFLOW_TEMPLATE="$ROOT/.github/templates/required-workflows/mergepath-merge-queue-authorization.yml"
+AUTH_WORKFLOW="$ROOT/.github/workflows/merge-queue-authorization.yml"
+SUBJECT="$ROOT/scripts/workflow/merge-group-required-checks.sh"
+ADMISSION="$ROOT/scripts/workflow/merge-queue-required-admission.sh"
+RECORDER="$ROOT/scripts/workflow/record-merge-queue-authorization.sh"
+ARM_POLICY="$ROOT/scripts/workflow/merge-queue-arm-policy.sh"
+MATERIALIZER="$ROOT/scripts/build/materialize-merge-queue-policy-source.sh"
+POLICY="$ROOT/.github/review-policy.yml"
+ROLLOUT_LIB="$ROOT/scripts/lib/merge-queue-protection.sh"
+AUTH_LIB="$ROOT/scripts/lib/merge-queue-authorization.sh"
+
+if [ -e "$ROOT/tests/test_merge_group_required_checks.sh" ]; then
+  echo "FAIL: #1058 acceptance keeps behavioral coverage in this existing CI wrapper, not a new tests/ file" >&2
+  exit 1
+fi
+
+for file in "$WORKFLOW_TEMPLATE" "$AUTH_WORKFLOW" "$POLICY" "$ROLLOUT_LIB" \
+  "$AUTH_LIB"; do
+  [ -f "$file" ] || {
+    echo "FAIL: required merge-queue surface is missing: $file" >&2
+    exit 1
+  }
+done
+for file in "$SUBJECT" "$ADMISSION" "$RECORDER" "$ARM_POLICY" \
+  "$MATERIALIZER"; do
+  [ -x "$file" ] || {
+    echo "FAIL: required merge-queue executable is missing: $file" >&2
+    exit 1
+  }
+done
+
+for file in "$POLICY" "$ROLLOUT_LIB"; do
+  if grep -qF 'merge_queue_promotion_head' "$file"; then
+    echo "FAIL: rollout predeclares only the promotion PR; its head comes from the later author action: $file" >&2
+    exit 1
+  fi
+  grep -qF 'merge_queue_promotion_pr' "$file" || {
+    echo "FAIL: rollout lost its predeclared promotion PR selector: $file" >&2
+    exit 1
+  }
+done
+
+for fragment in \
+  'pull_request:' \
+  'merge_group:' \
+  'actions: read' \
+  'checks: read' \
+  'contents: read' \
+  'issues: read' \
+  'pull-requests: read' \
+  'security-events: read' \
+  'statuses: read' \
+  'repository: ${{ github.repository }}' \
+  'ref: ${{ github.event.pull_request.base.sha }}' \
+  'ref: ${{ github.event.merge_group.base_sha }}' \
+  'persist-credentials: false' \
+  'path: trusted-base' \
+  'GH_TOKEN: ${{ github.token }}' \
+  'PR_NUMBER: ${{ github.event.pull_request.number }}' \
+  'EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}' \
+  'EVENT_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}' \
+  'WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}' \
+  'WORKFLOW_FILE_PATH: ${{ job.workflow_file_path }}' \
+  'WORKFLOW_REF: ${{ job.workflow_ref }}' \
+  'WORKFLOW_SHA: ${{ job.workflow_sha }}' \
+  '--workflow-repository "$WORKFLOW_REPOSITORY"' \
+  '--workflow-file-path "$WORKFLOW_FILE_PATH"' \
+  '--workflow-ref "$WORKFLOW_REF"' \
+  '--workflow-sha "$WORKFLOW_SHA"' \
+  '--pr "$PR_NUMBER"' \
+  '--head-sha "$EVENT_HEAD_SHA"' \
+  '--head-repo "$EVENT_HEAD_REPOSITORY"' \
+  'scripts/workflow/merge-queue-required-admission.sh' \
+  'scripts/workflow/merge-group-required-checks.sh' \
+  'Merge group required-check authorization' \
+  'Label Gate' \
+  'Self-Review Required' \
+  'CodeRabbit unresolved blocking findings' \
+  'Codex P1 unresolved threads' \
+  'Merge clearance gate'; do
+  grep -qF -- "$fragment" "$WORKFLOW_TEMPLATE" || {
+    echo "FAIL: required-workflow template lost required fragment: $fragment" >&2
+    exit 1
+  }
+done
+
+for forbidden in \
+  '${{ secrets.' \
+  'AUTHOR_MERGE_TOKEN' \
+  'OP_PREFLIGHT_AUTHOR_PAT' \
+  ': write' \
+  'write-all' \
+  'pull_request_target:' \
+  'types:' \
+  'push:' \
+  'schedule:' \
+  'repository_dispatch:' \
+  'workflow_dispatch:' \
+  'cancel-in-progress:' \
+  'ref: ${{ github.event.pull_request.head.sha }}' \
+  'ref: ${{ github.event.merge_group.head_sha }}' \
+  'ref: ${{ github.sha }}' \
+  'uses: ./' \
+  'gh pr merge' \
+  'gh pr update-branch' \
+  'gh api --method' \
+  'gh api -X'; do
+  if grep -qF -- "$forbidden" "$WORKFLOW_TEMPLATE"; then
+    echo "FAIL: inert required-workflow template contains forbidden authority or candidate code: $forbidden" >&2
+    exit 1
+  fi
+done
+if [ "$(grep -cF 'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' \
+    "$WORKFLOW_TEMPLATE")" -ne 2 ] \
+    || [ "$(grep -cF 'repository: ${{ github.repository }}' \
+      "$WORKFLOW_TEMPLATE")" -ne 2 ] \
+    || [ "$(grep -cF 'path: trusted-base' "$WORKFLOW_TEMPLATE")" -ne 2 ]; then
+  echo "FAIL: required template must contain exactly two pinned trusted-base checkouts" >&2
+  exit 1
+fi
+
+target_merge_group_workflows=$(grep -IlRE \
+  '^[[:space:]]*merge_group[[:space:]]*:' "$ROOT/.github/workflows" \
+  --include='*.yml' --include='*.yaml' 2>/dev/null || true)
+if [ -n "$target_merge_group_workflows" ]; then
+  echo "FAIL: target repository must not carry an ordinary merge_group workflow:" >&2
+  printf '%s\n' "$target_merge_group_workflows" >&2
+  exit 1
+fi
+if [ -e "$ROOT/.github/workflows/mergepath-merge-queue-authorization.yml" ]; then
+  echo "FAIL: required workflow must remain an inert template, not a target workflow" >&2
+  exit 1
+fi
+
+for fragment in \
+  'git -C "$ROOT" rev-parse --verify "$EVENT_HEAD_SHA^{commit}"' \
+  'git -C "$ROOT" diff --quiet --no-ext-diff' \
+  '"$EVENT_BASE_SHA" "$EVENT_HEAD_SHA" -- .github/workflows' \
+  'candidate changes a target workflow' \
+  'could not compare immutable base and head workflow trees'; do
+  grep -qF -- "$fragment" "$ADMISSION" || {
+    echo "FAIL: admission lost immutable workflow-tree proof: $fragment" >&2
+    exit 1
+  }
+done
+
+for fragment in \
+  'pull_request_target:' \
+  'types: [auto_merge_enabled]' \
+  'cancel-in-progress: false' \
+  'ref: ${{ github.event.pull_request.base.sha }}' \
+  'persist-credentials: false' \
+  'GH_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}' \
+  'OP_PREFLIGHT_AUTHOR_PAT: ${{ secrets.AUTHOR_MERGE_TOKEN }}' \
+  'scripts/workflow/record-merge-queue-authorization.sh'; do
+  grep -qF "$fragment" "$AUTH_WORKFLOW" || {
+    echo "FAIL: queue-authorization workflow lost required fragment: $fragment" >&2
+    exit 1
+  }
+done
+
+AUTH_JOB_IF=$(awk '
+  /^    if: >-$/ { capture=1; next }
+  capture && /^    [^ ]/ { exit }
+  capture {
+    sub(/^[[:space:]]+/, "")
+    if (length > 0) {
+      if (seen) printf " "
+      printf "%s", $0
+      seen=1
+    }
+  }
+' "$AUTH_WORKFLOW")
+EXPECTED_AUTH_JOB_IF="github.event.repository.default_branch == 'main' && github.event.pull_request.base.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.auto_merge.enabled_by.login == github.event.pull_request.user.login"
+if [ "$AUTH_JOB_IF" != "$EXPECTED_AUTH_JOB_IF" ]; then
+  echo "FAIL: marker-writer job gate is not the exact trusted event-envelope predicate" >&2
+  exit 1
+fi
+
+auth_job_line=$(grep -n '^  record:$' "$AUTH_WORKFLOW" \
+  | head -1 | cut -d: -f1 || true)
+auth_if_line=$(grep -n '^    if: >-$' "$AUTH_WORKFLOW" \
+  | head -1 | cut -d: -f1 || true)
+auth_runner_line=$(grep -n '^    runs-on:' "$AUTH_WORKFLOW" \
+  | head -1 | cut -d: -f1 || true)
+auth_checkout_line=$(grep -n 'uses: actions/checkout@' "$AUTH_WORKFLOW" \
+  | head -1 | cut -d: -f1 || true)
+auth_secret_line=$(grep -nF '${{ secrets.AUTHOR_MERGE_TOKEN }}' \
+  "$AUTH_WORKFLOW" | head -1 | cut -d: -f1 || true)
+if [ -z "$auth_job_line" ] || [ -z "$auth_if_line" ] \
+    || [ -z "$auth_runner_line" ] || [ -z "$auth_checkout_line" ] \
+    || [ -z "$auth_secret_line" ] \
+    || [ "$auth_job_line" -ge "$auth_if_line" ] \
+    || [ "$auth_if_line" -ge "$auth_runner_line" ] \
+    || [ "$auth_if_line" -ge "$auth_checkout_line" ] \
+    || [ "$auth_if_line" -ge "$auth_secret_line" ]; then
+  echo "FAIL: marker-writer authority gate must be job-level and precede runner, checkout, and secret" >&2
+  exit 1
+fi
+
+if grep -qF 'pull_request:' "$AUTH_WORKFLOW"; then
+  echo "FAIL: queue authorization must execute only from pull_request_target trusted code" >&2
+  exit 1
+fi
+if grep -qF 'auto_merge.enabled_at' "$AUTH_WORKFLOW" \
+  || grep -qF -- '--enabled-at' "$AUTH_WORKFLOW" \
+  || grep -qF -- '--enabled-at' "$RECORDER"; then
+  echo "FAIL: recorder must derive native enabledAt and mergeMethod from live GraphQL autoMergeRequest" >&2
+  exit 1
+fi
+for fragment in \
+  'AUTO_MERGE_ENABLED_EVENT' \
+  'AUTO_SQUASH_ENABLED_EVENT' \
+  'AUTO_REBASE_ENABLED_EVENT' \
+  'AUTO_MERGE_DISABLED_EVENT' \
+  'PULL_REQUEST_COMMIT' \
+  'HEAD_REF_FORCE_PUSHED_EVENT' \
+  'HEAD_REF_DELETED_EVENT' \
+  'HEAD_REF_RESTORED_EVENT' \
+  'AutoMergeEnabledEvent' \
+  'AutoSquashEnabledEvent' \
+  'AutoRebaseEnabledEvent' \
+  'AutoMergeDisabledEvent' \
+  'PullRequestCommit' \
+  'HeadRefForcePushedEvent' \
+  'HeadRefDeletedEvent' \
+  'HeadRefRestoredEvent' \
+  'kind:"head_commit"' \
+  'kind:"head_force_pushed"' \
+  'kind:"head_deleted"' \
+  'kind:"head_restored"'; do
+  grep -qF "$fragment" "$AUTH_LIB" || {
+    echo "FAIL: authorization timeline lost live-schema event: $fragment" >&2
+    exit 1
+  }
+done
+for fragment in 'autoMergeRequest' 'enabledAt' 'mergeMethod'; do
+  grep -qF "$fragment" "$RECORDER" || {
+    echo "FAIL: recorder lost GraphQL autoMergeRequest field: $fragment" >&2
+    exit 1
+  }
+done
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/merge-group-required-checks.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+pass() { echo "PASS: $*"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL: $*" >&2; FAIL=$((FAIL + 1)); }
+
+capture() {
+  set +e
+  CAPTURE_OUTPUT=$("$@" 2>&1)
+  CAPTURE_RC=$?
+  set -e
+}
+
+expect_rc() {
+  local name="$1" expected="$2"
+  shift 2
+  capture "$@"
+  if [ "$CAPTURE_RC" -eq "$expected" ]; then
+    pass "$name"
+  else
+    fail "$name (expected rc $expected, got $CAPTURE_RC: $CAPTURE_OUTPUT)"
+  fi
+}
+
+expect_nonzero() {
+  local name="$1"
+  shift
+  capture "$@"
+  if [ "$CAPTURE_RC" -ne 0 ]; then
+    pass "$name"
+  else
+    fail "$name (expected rejection, got success: $CAPTURE_OUTPUT)"
+  fi
+}
+
+expect_output() {
+  local name="$1" expected="$2"
+  shift 2
+  capture "$@"
+  if [ "$CAPTURE_RC" -eq 0 ] && [ "$CAPTURE_OUTPUT" = "$expected" ]; then
+    pass "$name"
+  else
+    fail "$name (expected '$expected', got rc $CAPTURE_RC: '$CAPTURE_OUTPUT')"
+  fi
+}
+
+for tool in jq bash cmp shasum; do
+  command -v "$tool" >/dev/null 2>&1 || {
+    echo "SKIP: $tool is required" >&2
+    exit 0
+  }
+done
+
+# Evaluate the exact expression extracted from the workflow against event
+# envelopes. The structural equality check above constrains the translation
+# to this five-predicate grammar; these cases then prove its authority
+# boundary rather than testing a separately handwritten approximation.
+AUTH_JOB_JQ=$(printf '%s\n' "$AUTH_JOB_IF" | sed \
+  -e 's/github\.event\.repository\./.repository./g' \
+  -e 's/github\.event\.pull_request\./.pull_request./g' \
+  -e 's/github\.repository/.repository_full_name/g' \
+  -e "s/'main'/\"main\"/g" \
+  -e 's/ && / and /g')
+MARKER_JOB_EVENT=$(jq -cn --arg repo owner/repo \
+  --arg author nathanjohnpayne '{
+  repository_full_name:$repo,
+  repository:{default_branch:"main"},
+  pull_request:{
+    base:{repo:{full_name:$repo},ref:"main"},
+    head:{repo:{full_name:$repo}},
+    auto_merge:{enabled_by:{login:$author}},
+    user:{login:$author}}
+  }')
+marker_job_gate() {
+  printf '%s' "$1" | jq -e "$AUTH_JOB_JQ" >/dev/null
+}
+
+expect_rc "marker-writer job gate accepts the exact trusted event envelope" 0 \
+  marker_job_gate "$MARKER_JOB_EVENT"
+NON_DEFAULT_BASE_EVENT=$(printf '%s' "$MARKER_JOB_EVENT" | jq -c \
+  '.pull_request.base.ref="release"')
+expect_rc "non-default base cannot instantiate checkout or secret-bearing marker job" \
+  1 marker_job_gate "$NON_DEFAULT_BASE_EVENT"
+NON_MAIN_DEFAULT_EVENT=$(printf '%s' "$MARKER_JOB_EVENT" | jq -c '
+  .repository.default_branch="release" |
+  .pull_request.base.ref="release"')
+expect_rc "marker-writer job gate requires literal main as the default branch" 1 \
+  marker_job_gate "$NON_MAIN_DEFAULT_EVENT"
+FOREIGN_BASE_EVENT=$(printf '%s' "$MARKER_JOB_EVENT" | jq -c \
+  '.pull_request.base.repo.full_name="another/repo"')
+expect_rc "marker-writer job gate rejects a foreign base repository" 1 \
+  marker_job_gate "$FOREIGN_BASE_EVENT"
+FOREIGN_HEAD_EVENT=$(printf '%s' "$MARKER_JOB_EVENT" | jq -c \
+  '.pull_request.head.repo.full_name="fork/repo"')
+expect_rc "marker-writer job gate rejects a forked head repository" 1 \
+  marker_job_gate "$FOREIGN_HEAD_EVENT"
+FOREIGN_ENABLER_EVENT=$(printf '%s' "$MARKER_JOB_EVENT" | jq -c \
+  '.pull_request.auto_merge.enabled_by.login="mallory"')
+expect_rc "marker-writer job gate requires enabled-by to equal PR author" 1 \
+  marker_job_gate "$FOREIGN_ENABLER_EVENT"
+
+# The deployment boundary is a deterministic two-workflow materialization into
+# the separately protected policy repository. Check mode must reject either
+# workflow drifting after the write.
+POLICY_SOURCE="$TMP/policy-source"
+expect_rc "materializer writes the two policy-source workflows" 0 \
+  "$MATERIALIZER" --write "$POLICY_SOURCE"
+if [ "$(find "$POLICY_SOURCE/.github/workflows" -type f \
+    | sed "s|$POLICY_SOURCE/||" | sort | tr '\n' ' ')" = \
+    ".github/workflows/mergepath-merge-queue-authorization.yml .github/workflows/mergepath-repo-lint.yml " ] \
+    && cmp -s "$WORKFLOW_TEMPLATE" \
+      "$POLICY_SOURCE/.github/workflows/mergepath-merge-queue-authorization.yml"; then
+  pass "materializer emits only the exact inert authorization and repo-lint workflows"
+else
+  fail "materializer output set or authorization bytes are not exact"
+fi
+expect_rc "materializer check accepts an exact policy-source tree" 0 \
+  "$MATERIALIZER" --check "$POLICY_SOURCE"
+printf '\n# adversarial authorization drift\n' >> \
+  "$POLICY_SOURCE/.github/workflows/mergepath-merge-queue-authorization.yml"
+expect_nonzero "materializer check rejects authorization workflow drift" \
+  "$MATERIALIZER" --check "$POLICY_SOURCE"
+expect_rc "materializer write restores authorization drift" 0 \
+  "$MATERIALIZER" --write "$POLICY_SOURCE"
+printf '\n# adversarial repo-lint drift\n' >> \
+  "$POLICY_SOURCE/.github/workflows/mergepath-repo-lint.yml"
+expect_nonzero "materializer check rejects repo-lint workflow drift" \
+  "$MATERIALIZER" --check "$POLICY_SOURCE"
+expect_rc "materializer write restores repo-lint drift" 0 \
+  "$MATERIALIZER" --write "$POLICY_SOURCE"
+mv "$POLICY_SOURCE/.github/workflows/mergepath-repo-lint.yml" \
+  "$POLICY_SOURCE/.github/workflows/mergepath-repo-lint.yml.missing"
+expect_nonzero "materializer check rejects a missing required workflow" \
+  "$MATERIALIZER" --check "$POLICY_SOURCE"
+mv "$POLICY_SOURCE/.github/workflows/mergepath-repo-lint.yml.missing" \
+  "$POLICY_SOURCE/.github/workflows/mergepath-repo-lint.yml"
+expect_rc "materializer check clears after exact restoration" 0 \
+  "$MATERIALIZER" --check "$POLICY_SOURCE"
+
+# Public pure-function seams.
+# shellcheck source=../lib/review-policy-scalar.sh
+. "$ROOT/scripts/lib/review-policy-scalar.sh"
+# shellcheck source=../lib/merge-queue-protection.sh
+. "$ROOT/scripts/lib/merge-queue-protection.sh"
+# shellcheck source=../lib/merge-queue-authorization.sh
+. "$ROOT/scripts/lib/merge-queue-authorization.sh"
+
+HEAD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+OTHER_HEAD=dddddddddddddddddddddddddddddddddddddddd
+BASE_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+GROUP_SHA=cccccccccccccccccccccccccccccccccccccccc
+WORKFLOW_SHA=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+AUTHOR=nathanjohnpayne
+REPO=owner/repo
+TARGET_REPOSITORY_ID=111
+WORKFLOW_REPOSITORY=owner/mergepath-policy
+WORKFLOW_REPOSITORY_ID=222
+WORKFLOW_FILE_PATH=.github/workflows/mergepath-merge-queue-authorization.yml
+WORKFLOW_SOURCE_REF=refs/heads/main
+WORKFLOW_RUNTIME_REF="$WORKFLOW_REPOSITORY/$WORKFLOW_FILE_PATH@$WORKFLOW_SOURCE_REF"
+PR=7
+QUEUE_ID=Q1
+ACTIVATED_AT=2026-01-01T00:00:00Z
+ARMED_AT=2026-01-02T00:00:00Z
+ENQUEUED_AT=2026-01-03T00:00:00Z
+QUEUE_CONFIG='{"maximumEntriesToBuild":1,"maximumEntriesToMerge":1,"minimumEntriesToMerge":1,"mergeMethod":"SQUASH","mergingStrategy":"ALLGREEN"}'
+
+live_base_line=$(grep -nF 'LIVE_BASE_SHA=$(gh api' "$ARM_POLICY" \
+  | head -1 | cut -d: -f1 || true)
+activation_line=$(grep -nF \
+  'mergepath_merge_queue_rollout_is_active "$ROLLOUT_CONFIG" "$ROLLOUT_NOW"' \
+  "$ARM_POLICY" | head -1 | cut -d: -f1 || true)
+if [ -n "$live_base_line" ] && [ -n "$activation_line" ] \
+  && [ "$live_base_line" -lt "$activation_line" ]; then
+  pass "arm policy binds the live PR base before rollout activation classification"
+else
+  fail "arm policy can classify activation before binding its trusted checkout to the live PR base"
+fi
+
+transition_enabled_line=$(grep -nF \
+  'if [ "$TRANSITION_MODE" = "enabled" ]; then' "$ARM_POLICY" \
+  | head -1 | cut -d: -f1 || true)
+transition_prerequisite_line=$(grep -nF \
+  'mergepath_merge_queue_verify_promotion_prerequisite' "$ARM_POLICY" \
+  | head -1 | cut -d: -f1 || true)
+transition_enabled_end=$(awk -v start="${transition_enabled_line:-0}" '
+  NR > start && /^  fi$/ { print NR; exit }
+' "$ARM_POLICY")
+if [ -n "$transition_enabled_line" ] \
+  && [ -n "$transition_prerequisite_line" ] \
+  && [ -n "$transition_enabled_end" ] \
+  && [ "$transition_enabled_line" -lt "$transition_prerequisite_line" ] \
+  && [ "$transition_prerequisite_line" -lt "$transition_enabled_end" ]; then
+  pass "arm policy requires the merged-canary proof only for enabled transition mode"
+else
+  fail "arm policy lost its enabled-only merged-canary prerequisite"
+fi
+
+write_policy() {
+  printf '%s\n' "$@" > "$TMP/policy.yml"
+}
+
+rollout_source_lines() {
+  printf '%s\n' \
+    "merge_queue_ruleset_id: 333" \
+    "merge_queue_target_repository_id: $TARGET_REPOSITORY_ID" \
+    "merge_queue_required_workflow_repository: $WORKFLOW_REPOSITORY" \
+    "merge_queue_required_workflow_repository_id: $WORKFLOW_REPOSITORY_ID" \
+    "merge_queue_required_workflow_ref: $WORKFLOW_SOURCE_REF" \
+    "merge_queue_required_workflow_sha: $WORKFLOW_SHA"
+}
+
+# Rollout fence: absent means dark; canary binds its own exact head and
+# predeclares only the promotion PR number. The promotion head is deliberately
+# learned from that later native owner action, avoiding a parent-commit
+# self-reference. Enabled rejects stale selectors, and timestamps cannot adopt
+# an old entry.
+write_policy "author_identity: $AUTHOR"
+capture mergepath_merge_queue_rollout_config "$TMP/policy.yml"
+if [ "$CAPTURE_RC" -eq 0 ] && [ "$(printf '%s' "$CAPTURE_OUTPUT" | jq -r .mode)" = disabled ]; then
+  pass "absent rollout keys default to disabled"
+else
+  fail "absent rollout keys did not default to disabled"
+fi
+DISABLED_CONFIG=$CAPTURE_OUTPUT
+expect_rc "disabled rollout rejects every PR" 4 \
+  mergepath_merge_queue_rollout_role "$DISABLED_CONFIG" "$PR" "$HEAD_SHA"
+
+write_policy \
+  "merge_queue_rollout_mode: disabled" \
+  "merge_queue_canary_pr: 7" \
+  "merge_queue_canary_head: $HEAD_SHA"
+expect_rc "disabled rollout rejects leftover selectors" 1 \
+  mergepath_merge_queue_rollout_config "$TMP/policy.yml"
+
+write_policy \
+  "merge_queue_rollout_mode: canary" \
+  "merge_queue_canary_pr: 7" \
+  "merge_queue_canary_head: $HEAD_SHA" \
+  "merge_queue_promotion_pr: 8" \
+  "merge_queue_enabled_at: $ACTIVATED_AT" \
+  "$(rollout_source_lines)"
+CANARY_CONFIG=$(mergepath_merge_queue_rollout_config "$TMP/policy.yml")
+expect_rc "activation classifier identifies disabled rollout" 4 \
+  mergepath_merge_queue_rollout_is_active "$DISABLED_CONFIG" \
+  "$ACTIVATED_AT"
+expect_rc "activation classifier identifies a future scheduled rollout" 5 \
+  mergepath_merge_queue_rollout_is_active "$CANARY_CONFIG" \
+  2025-12-31T23:59:59Z
+expect_rc "activation classifier accepts the activation boundary" 0 \
+  mergepath_merge_queue_rollout_is_active "$CANARY_CONFIG" \
+  "$ACTIVATED_AT"
+MALFORMED_ACTIVATION_CONFIG=$(printf '%s' "$CANARY_CONFIG" | jq -c \
+  '.enabled_at="not-a-time"')
+expect_rc "activation classifier rejects malformed rollout data" 1 \
+  mergepath_merge_queue_rollout_is_active "$MALFORMED_ACTIVATION_CONFIG" \
+  "$ACTIVATED_AT"
+expect_output "canary exact head is selected" canary \
+  mergepath_merge_queue_rollout_role "$CANARY_CONFIG" 7 "$HEAD_SHA"
+expect_output "predeclared promotion PR selects its live exact head" promotion \
+  mergepath_merge_queue_rollout_role "$CANARY_CONFIG" 8 "$OTHER_HEAD"
+expect_rc "canary changed head is out of scope" 4 \
+  mergepath_merge_queue_rollout_role "$CANARY_CONFIG" 7 "$OTHER_HEAD"
+expect_output "same promotion PR can present a different later live head" promotion \
+  mergepath_merge_queue_rollout_role "$CANARY_CONFIG" 8 "$HEAD_SHA"
+expect_rc "entry before activation is rejected" 1 \
+  mergepath_merge_queue_rollout_entry_scope "$CANARY_CONFIG" 7 "$HEAD_SHA" \
+  2025-12-31T23:59:59Z 2025-01-01T00:00:00Z
+expect_output "entry at activation boundary is accepted" canary \
+  mergepath_merge_queue_rollout_entry_scope "$CANARY_CONFIG" 7 "$HEAD_SHA" \
+  "$ACTIVATED_AT" 2025-01-01T00:00:00Z
+expect_output "entry after activation is accepted" canary \
+  mergepath_merge_queue_rollout_entry_scope "$CANARY_CONFIG" 7 "$HEAD_SHA" \
+  "$ENQUEUED_AT" 2025-01-01T00:00:00Z
+expect_rc "malformed queue timestamp is rejected" 1 \
+  mergepath_merge_queue_rollout_entry_scope "$CANARY_CONFIG" 7 "$HEAD_SHA" \
+  nope 2025-01-01T00:00:00Z
+
+write_policy \
+  "merge_queue_rollout_mode: canary" \
+  "merge_queue_canary_pr: 7" \
+  "merge_queue_canary_head: $HEAD_SHA" \
+  "merge_queue_promotion_pr: 7" \
+  "merge_queue_enabled_at: $ACTIVATED_AT" \
+  "$(rollout_source_lines)"
+expect_rc "canary and promotion must be different PRs" 1 \
+  mergepath_merge_queue_rollout_config "$TMP/policy.yml"
+
+write_policy \
+  "merge_queue_rollout_mode: canary" \
+  "merge_queue_canary_pr: 7" \
+  "merge_queue_canary_head: $HEAD_SHA" \
+  "merge_queue_promotion_pr: 0" \
+  "merge_queue_enabled_at: $ACTIVATED_AT" \
+  "$(rollout_source_lines)"
+expect_rc "canary requires a predeclared promotion" 1 \
+  mergepath_merge_queue_rollout_config "$TMP/policy.yml"
+
+write_policy \
+  "merge_queue_rollout_mode: enabled" \
+  "merge_queue_canary_pr: 0" \
+  "merge_queue_canary_head: ''" \
+  "merge_queue_promotion_pr: 0" \
+  "merge_queue_enabled_at: $ACTIVATED_AT" \
+  "$(rollout_source_lines)"
+ENABLED_CONFIG=$(mergepath_merge_queue_rollout_config "$TMP/policy.yml")
+expect_output "enabled rollout accepts an arbitrary exact head" enabled \
+  mergepath_merge_queue_rollout_role "$ENABLED_CONFIG" 91 "$OTHER_HEAD"
+expect_rc "enabled rollout rejects a PR created before activation" 1 \
+  mergepath_merge_queue_rollout_entry_scope "$ENABLED_CONFIG" 91 \
+  "$OTHER_HEAD" "$ENQUEUED_AT" 2025-12-31T23:59:59Z
+expect_output "enabled rollout accepts a PR created at activation" enabled \
+  mergepath_merge_queue_rollout_entry_scope "$ENABLED_CONFIG" 91 \
+  "$OTHER_HEAD" "$ENQUEUED_AT" "$ACTIVATED_AT"
+expect_rc "enabled rollout rejects a malformed PR creation timestamp" 1 \
+  mergepath_merge_queue_rollout_entry_scope "$ENABLED_CONFIG" 91 \
+  "$OTHER_HEAD" "$ENQUEUED_AT" nope
+
+write_policy \
+  "merge_queue_rollout_mode: enabled" \
+  "merge_queue_canary_pr: 7" \
+  "merge_queue_canary_head: $HEAD_SHA" \
+  "merge_queue_promotion_pr: 0" \
+  "merge_queue_enabled_at: $ACTIVATED_AT" \
+  "$(rollout_source_lines)"
+expect_rc "enabled rollout rejects stale canary selectors" 1 \
+  mergepath_merge_queue_rollout_config "$TMP/policy.yml"
+
+write_policy \
+  "merge_queue_rollout_mode: enabled" \
+  "merge_queue_canary_pr: 0" \
+  "merge_queue_canary_head: ''" \
+  "merge_queue_promotion_pr: 0" \
+  "merge_queue_enabled_at: not-a-time" \
+  "$(rollout_source_lines)"
+expect_rc "enabled rollout requires an RFC3339 activation timestamp" 1 \
+  mergepath_merge_queue_rollout_config "$TMP/policy.yml"
+
+# The runtime required-workflow boundary has two independent proofs: the job's
+# immutable source identity and the effective active branch rules. The source
+# repository is deliberately distinct from the protected target repository.
+TARGET_METADATA=$(jq -cn --arg repo "$REPO" \
+  --argjson id "$TARGET_REPOSITORY_ID" '{id:$id,full_name:$repo,
+  owner:{login:"owner",type:"Organization"},visibility:"public",
+  fork:false,archived:false,disabled:false}')
+SOURCE_METADATA=$(jq -cn --arg repo "$WORKFLOW_REPOSITORY" \
+  --argjson id "$WORKFLOW_REPOSITORY_ID" '{id:$id,full_name:$repo,
+  owner:{login:"owner",type:"Organization"},visibility:"public",
+  fork:false,archived:false,disabled:false}')
+
+mkdir -p "$TMP/metadata-bin"
+cat > "$TMP/metadata-bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = api ] || exit 90
+case "$2" in
+  repos/owner/repo) printf '%s\n' "$TARGET_METADATA" ;;
+  repos/owner/mergepath-policy) printf '%s\n' "$SOURCE_METADATA" ;;
+  *) echo "unexpected metadata endpoint: $2" >&2; exit 90 ;;
+esac
+STUB
+chmod +x "$TMP/metadata-bin/gh"
+
+validate_runtime_workflow() {
+  local config="$1" repository="$2" path="$3" ref="$4" sha="$5"
+  local target_metadata="$6" source_metadata="$7"
+  TARGET_METADATA="$target_metadata" SOURCE_METADATA="$source_metadata" \
+    PATH="$TMP/metadata-bin:$PATH" bash -c '
+      . "$1"
+      mergepath_merge_queue_validate_required_workflow \
+        "$2" "$3" "$4" "$5" "$6" "$7"
+    ' bash "$ROLLOUT_LIB" "$config" "$REPO" "$repository" "$path" \
+      "$ref" "$sha"
+}
+
+expect_rc "runtime identity accepts the exact distinct required-workflow source" 0 \
+  validate_runtime_workflow "$ENABLED_CONFIG" "$WORKFLOW_REPOSITORY" \
+  "$WORKFLOW_FILE_PATH" "$WORKFLOW_RUNTIME_REF" "$WORKFLOW_SHA" \
+  "$TARGET_METADATA" "$SOURCE_METADATA"
+expect_nonzero "runtime identity rejects the target repository as workflow source" \
+  validate_runtime_workflow "$ENABLED_CONFIG" "$REPO" \
+  "$WORKFLOW_FILE_PATH" "$WORKFLOW_RUNTIME_REF" "$WORKFLOW_SHA" \
+  "$TARGET_METADATA" "$SOURCE_METADATA"
+expect_nonzero "runtime identity rejects a different source path" \
+  validate_runtime_workflow "$ENABLED_CONFIG" "$WORKFLOW_REPOSITORY" \
+  .github/workflows/replaced.yml "$WORKFLOW_RUNTIME_REF" "$WORKFLOW_SHA" \
+  "$TARGET_METADATA" "$SOURCE_METADATA"
+expect_nonzero "runtime identity rejects a different source ref" \
+  validate_runtime_workflow "$ENABLED_CONFIG" "$WORKFLOW_REPOSITORY" \
+  "$WORKFLOW_FILE_PATH" \
+  "$WORKFLOW_REPOSITORY/$WORKFLOW_FILE_PATH@refs/heads/other" \
+  "$WORKFLOW_SHA" "$TARGET_METADATA" "$SOURCE_METADATA"
+expect_nonzero "runtime identity rejects a different source SHA" \
+  validate_runtime_workflow "$ENABLED_CONFIG" "$WORKFLOW_REPOSITORY" \
+  "$WORKFLOW_FILE_PATH" "$WORKFLOW_RUNTIME_REF" "$OTHER_HEAD" \
+  "$TARGET_METADATA" "$SOURCE_METADATA"
+WRONG_TARGET_ID=$(printf '%s' "$TARGET_METADATA" | jq -c \
+  --argjson id "$WORKFLOW_REPOSITORY_ID" '.id=$id')
+expect_nonzero "runtime identity does not conflate target and source repository IDs" \
+  validate_runtime_workflow "$ENABLED_CONFIG" "$WORKFLOW_REPOSITORY" \
+  "$WORKFLOW_FILE_PATH" "$WORKFLOW_RUNTIME_REF" "$WORKFLOW_SHA" \
+  "$WRONG_TARGET_ID" "$SOURCE_METADATA"
+FORKED_SOURCE=$(printf '%s' "$SOURCE_METADATA" | jq -c '.fork=true')
+expect_nonzero "runtime identity rejects a forked policy source" \
+  validate_runtime_workflow "$ENABLED_CONFIG" "$WORKFLOW_REPOSITORY" \
+  "$WORKFLOW_FILE_PATH" "$WORKFLOW_RUNTIME_REF" "$WORKFLOW_SHA" \
+  "$TARGET_METADATA" "$FORKED_SOURCE"
+FOREIGN_SOURCE=$(printf '%s' "$SOURCE_METADATA" | jq -c \
+  '.owner.login="another-org"')
+expect_nonzero "runtime identity rejects a policy source outside the target organization" \
+  validate_runtime_workflow "$ENABLED_CONFIG" "$WORKFLOW_REPOSITORY" \
+  "$WORKFLOW_FILE_PATH" "$WORKFLOW_RUNTIME_REF" "$WORKFLOW_SHA" \
+  "$TARGET_METADATA" "$FOREIGN_SOURCE"
+PRIVATE_SOURCE=$(printf '%s' "$SOURCE_METADATA" | jq -c \
+  '.visibility="private"')
+expect_nonzero "runtime identity rejects a private source for a public target" \
+  validate_runtime_workflow "$ENABLED_CONFIG" "$WORKFLOW_REPOSITORY" \
+  "$WORKFLOW_FILE_PATH" "$WORKFLOW_RUNTIME_REF" "$WORKFLOW_SHA" \
+  "$TARGET_METADATA" "$PRIVATE_SOURCE"
+
+EFFECTIVE_RULES=$(jq -cn --arg owner owner --arg ref "$WORKFLOW_SOURCE_REF" \
+  --arg sha "$WORKFLOW_SHA" --argjson ruleset 333 \
+  --argjson source "$WORKFLOW_REPOSITORY_ID" '[
+  {type:"merge_queue",ruleset_id:$ruleset,
+   ruleset_source_type:"Organization",ruleset_source:$owner,
+   parameters:{grouping_strategy:"ALLGREEN",max_entries_to_build:1,
+    max_entries_to_merge:1,min_entries_to_merge:1,merge_method:"SQUASH",
+    check_response_timeout_minutes:60,min_entries_to_merge_wait_minutes:0}},
+  {type:"workflows",ruleset_id:$ruleset,
+   ruleset_source_type:"Organization",ruleset_source:$owner,
+   parameters:{do_not_enforce_on_create:false,workflows:[
+    {repository_id:$source,
+     path:".github/workflows/mergepath-merge-queue-authorization.yml",
+     ref:$ref,sha:$sha},
+    {repository_id:$source,
+     path:".github/workflows/mergepath-repo-lint.yml",
+     ref:$ref,sha:$sha}]}}
+]')
+
+expect_rc "effective rules accept one active singleton queue and exact two pinned workflows" 0 \
+  mergepath_merge_queue_validate_effective_rules "$EFFECTIVE_RULES" \
+  "$ENABLED_CONFIG" "$REPO" SQUASH
+expect_rc "PR admission accepts the same active rules before a queue method is known" 0 \
+  mergepath_merge_queue_validate_effective_rules "$EFFECTIVE_RULES" \
+  "$ENABLED_CONFIG" "$REPO"
+MISSING_QUEUE_RULE=$(printf '%s' "$EFFECTIVE_RULES" | jq -c \
+  '[.[] | select(.type != "merge_queue")]')
+expect_nonzero "effective rules reject a missing native queue rule" \
+  mergepath_merge_queue_validate_effective_rules "$MISSING_QUEUE_RULE" \
+  "$ENABLED_CONFIG" "$REPO"
+HEADGREEN_RULES=$(printf '%s' "$EFFECTIVE_RULES" | jq -c \
+  'map(if .type == "merge_queue" then .parameters.grouping_strategy="HEADGREEN" else . end)')
+expect_nonzero "effective rules reject HEADGREEN queue grouping" \
+  mergepath_merge_queue_validate_effective_rules "$HEADGREEN_RULES" \
+  "$ENABLED_CONFIG" "$REPO"
+NON_SINGLETON_RULES=$(printf '%s' "$EFFECTIVE_RULES" | jq -c \
+  'map(if .type == "merge_queue" then .parameters.max_entries_to_build=2 else . end)')
+expect_nonzero "effective rules reject a non-singleton queue" \
+  mergepath_merge_queue_validate_effective_rules "$NON_SINGLETON_RULES" \
+  "$ENABLED_CONFIG" "$REPO"
+WRONG_RULESET_RULES=$(printf '%s' "$EFFECTIVE_RULES" | jq -c \
+  '.[1].ruleset_id=334')
+expect_nonzero "effective rules require queue and workflows from the predeclared ruleset" \
+  mergepath_merge_queue_validate_effective_rules "$WRONG_RULESET_RULES" \
+  "$ENABLED_CONFIG" "$REPO"
+ONE_WORKFLOW_RULES=$(printf '%s' "$EFFECTIVE_RULES" | jq -c \
+  '.[1].parameters.workflows |= [.[0]]')
+expect_nonzero "effective rules reject a missing required repo-lint workflow" \
+  mergepath_merge_queue_validate_effective_rules "$ONE_WORKFLOW_RULES" \
+  "$ENABLED_CONFIG" "$REPO"
+DUPLICATE_WORKFLOW_RULES=$(printf '%s' "$EFFECTIVE_RULES" | jq -c \
+  '.[1].parameters.workflows[1] = .[1].parameters.workflows[0]')
+expect_nonzero "effective rules reject duplicate paths instead of exact two workflows" \
+  mergepath_merge_queue_validate_effective_rules "$DUPLICATE_WORKFLOW_RULES" \
+  "$ENABLED_CONFIG" "$REPO"
+EXTRA_WORKFLOW_RULES=$(printf '%s' "$EFFECTIVE_RULES" | jq -c \
+  '.[1].parameters.workflows += [.[1].parameters.workflows[0] | .path=".github/workflows/extra.yml"]')
+expect_nonzero "effective rules reject a third required workflow" \
+  mergepath_merge_queue_validate_effective_rules "$EXTRA_WORKFLOW_RULES" \
+  "$ENABLED_CONFIG" "$REPO"
+TARGET_AS_SOURCE_RULES=$(printf '%s' "$EFFECTIVE_RULES" | jq -c \
+  --argjson id "$TARGET_REPOSITORY_ID" \
+  '.[1].parameters.workflows |= map(.repository_id=$id)')
+expect_nonzero "effective rules keep target and workflow-source repository IDs separate" \
+  mergepath_merge_queue_validate_effective_rules "$TARGET_AS_SOURCE_RULES" \
+  "$ENABLED_CONFIG" "$REPO"
+WRONG_SHA_RULES=$(printf '%s' "$EFFECTIVE_RULES" | jq -c \
+  --arg sha "$OTHER_HEAD" '.[1].parameters.workflows[0].sha=$sha')
+expect_nonzero "effective rules reject one workflow at a different SHA" \
+  mergepath_merge_queue_validate_effective_rules "$WRONG_SHA_RULES" \
+  "$ENABLED_CONFIG" "$REPO"
+WRONG_REF_RULES=$(printf '%s' "$EFFECTIVE_RULES" | jq -c \
+  '.[1].parameters.workflows[0].ref="refs/heads/other"')
+expect_nonzero "effective rules reject one workflow at a different ref" \
+  mergepath_merge_queue_validate_effective_rules "$WRONG_REF_RULES" \
+  "$ENABLED_CONFIG" "$REPO"
+
+# Promotion is not merely a second scoped head: the configured canary must
+# have merged at that exact head and its merge commit must be in live main.
+mkdir -p "$TMP/promotion-bin"
+cat > "$TMP/promotion-bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = api ] || exit 90
+case "$2" in
+  repos/owner/repo/pulls/7) printf '%s\n' "$PROMOTION_PR" ;;
+  repos/owner/repo/compare/*) printf '%s\n' "$PROMOTION_COMPARE" ;;
+  *) echo "unexpected promotion endpoint: $2" >&2; exit 90 ;;
+esac
+STUB
+chmod +x "$TMP/promotion-bin/gh"
+MERGE_SHA=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+PROMOTION_PR=$(jq -cn --arg repo "$REPO" --arg branch main \
+  --arg author "$AUTHOR" --arg head "$HEAD_SHA" --arg merge "$MERGE_SHA" '{
+    merged:true,state:"closed",head:{sha:$head,repo:{full_name:$repo}},
+    base:{ref:$branch,repo:{full_name:$repo}},user:{login:$author},
+    merged_at:"2026-01-02T00:00:00Z",merge_commit_sha:$merge
+  }')
+PROMOTION_COMPARE=$(jq -cn --arg merge "$MERGE_SHA" '{status:"ahead",
+  base_commit:{sha:$merge},merge_base_commit:{sha:$merge}}')
+export PROMOTION_PR PROMOTION_COMPARE
+expect_rc "promotion requires and accepts the exact merged canary" 0 env \
+  PATH="$TMP/promotion-bin:$PATH" bash -c \
+  '. "$1"; mergepath_merge_queue_verify_promotion_prerequisite "$2" owner/repo main nathanjohnpayne "$3"' \
+  bash "$ROOT/scripts/lib/merge-queue-protection.sh" "$CANARY_CONFIG" "$BASE_SHA"
+PROMOTION_PR=$(printf '%s' "$PROMOTION_PR" | jq -c \
+  --arg head "$OTHER_HEAD" '.head.sha=$head')
+export PROMOTION_PR
+expect_nonzero "promotion rejects a merge from a different canary head" env \
+  PATH="$TMP/promotion-bin:$PATH" bash -c \
+  '. "$1"; mergepath_merge_queue_verify_promotion_prerequisite "$2" owner/repo main nathanjohnpayne "$3"' \
+  bash "$ROOT/scripts/lib/merge-queue-protection.sh" "$CANARY_CONFIG" "$BASE_SHA"
+
+# The promotion slot is also the only predeclared rollback slot. Its inert
+# policy content must be one of exactly two shapes: clear selectors while
+# preserving enabled_at to promote, or clear selectors and enabled_at to roll
+# back. A transition cannot smuggle a different activation epoch or remain a
+# canary.
+mkdir -p "$TMP/transition-bin"
+cat > "$TMP/transition-bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = api ] || exit 90
+endpoint=""
+for arg in "$@"; do
+  case "$arg" in repos/*) endpoint="$arg" ;; esac
+done
+printf '%s\n' "$endpoint" >> "${TRANSITION_LOG:?}"
+case "$endpoint" in
+  repos/owner/repo/contents/.github/review-policy.yml*)
+    printf '%s\n' "$TRANSITION_POLICY"
+    ;;
+  repos/owner/repo/pulls/7)
+    printf '%s\n' "$TRANSITION_PR"
+    ;;
+  repos/owner/repo/compare/*)
+    printf '%s\n' "$PROMOTION_COMPARE"
+    ;;
+  *) echo "unexpected transition endpoint: $endpoint" >&2; exit 90 ;;
+esac
+STUB
+chmod +x "$TMP/transition-bin/gh"
+
+TRANSITION_ENABLED_POLICY=$(printf '%s\n' \
+  'merge_queue_rollout_mode: enabled' \
+  'merge_queue_canary_pr: 0' \
+  'merge_queue_canary_head: ""' \
+  'merge_queue_promotion_pr: 0' \
+  "merge_queue_enabled_at: $ACTIVATED_AT" \
+  "$(rollout_source_lines)")
+TRANSITION_DISABLED_POLICY=$(printf '%s\n' \
+  'merge_queue_rollout_mode: disabled' \
+  'merge_queue_canary_pr: 0' \
+  'merge_queue_canary_head: ""' \
+  'merge_queue_promotion_pr: 0' \
+  'merge_queue_enabled_at: ""')
+TRANSITION_CHANGED_AT_POLICY=$(printf '%s\n' \
+  'merge_queue_rollout_mode: enabled' \
+  'merge_queue_canary_pr: 0' \
+  'merge_queue_canary_head: ""' \
+  'merge_queue_promotion_pr: 0' \
+  'merge_queue_enabled_at: 2026-01-01T00:00:01Z' \
+  "$(rollout_source_lines)")
+TRANSITION_RETAINED_CANARY_POLICY=$(printf '%s\n' \
+  'merge_queue_rollout_mode: canary' \
+  'merge_queue_canary_pr: 7' \
+  "merge_queue_canary_head: $HEAD_SHA" \
+  'merge_queue_promotion_pr: 8' \
+  "merge_queue_enabled_at: $ACTIVATED_AT" \
+  "$(rollout_source_lines)")
+TRANSITION_DISABLED_WITH_TIMESTAMP=$(printf '%s\n' \
+  'merge_queue_rollout_mode: disabled' \
+  'merge_queue_canary_pr: 0' \
+  'merge_queue_canary_head: ""' \
+  'merge_queue_promotion_pr: 0' \
+  "merge_queue_enabled_at: $ACTIVATED_AT")
+
+transition_result() {
+  TRANSITION_POLICY="$1" TRANSITION_LOG="$TMP/transition-gh.log" \
+    PATH="$TMP/transition-bin:$PATH" bash -c '
+      . "$1"
+      . "$2"
+      mergepath_merge_queue_verify_promotion_transition \
+        "$3" owner/repo "$4"
+    ' bash "$ROOT/scripts/lib/review-policy-scalar.sh" \
+      "$ROOT/scripts/lib/merge-queue-protection.sh" "$CANARY_CONFIG" \
+      "$OTHER_HEAD"
+}
+
+: > "$TMP/transition-gh.log"
+expect_output "predeclared transition accepts exact canary-to-enabled policy" \
+  enabled transition_result "$TRANSITION_ENABLED_POLICY"
+expect_output "predeclared transition accepts exact canary-to-disabled rollback" \
+  disabled transition_result "$TRANSITION_DISABLED_POLICY"
+expect_nonzero "transition rejects a changed activation epoch" \
+  transition_result "$TRANSITION_CHANGED_AT_POLICY"
+expect_nonzero "transition rejects a candidate that remains canary" \
+  transition_result "$TRANSITION_RETAINED_CANARY_POLICY"
+expect_nonzero "transition rejects disabled mode with retained timestamp" \
+  transition_result "$TRANSITION_DISABLED_WITH_TIMESTAMP"
+
+TRANSITION_PR=$(jq -cn --arg repo "$REPO" --arg branch main \
+  --arg author "$AUTHOR" --arg head "$HEAD_SHA" --arg merge "$MERGE_SHA" '{
+    merged:false,state:"open",head:{sha:$head,repo:{full_name:$repo}},
+    base:{ref:$branch,repo:{full_name:$repo}},user:{login:$author},
+    merged_at:null,merge_commit_sha:$merge
+  }')
+export TRANSITION_PR PROMOTION_COMPARE
+
+transition_with_prerequisite() {
+  TRANSITION_POLICY="$1" TRANSITION_LOG="$TMP/transition-gh.log" \
+    TRANSITION_PR="$TRANSITION_PR" PROMOTION_COMPARE="$PROMOTION_COMPARE" \
+    PATH="$TMP/transition-bin:$PATH" bash -c '
+      . "$1"
+      . "$2"
+      mode=$(mergepath_merge_queue_verify_promotion_transition \
+        "$3" owner/repo "$4") || exit
+      if [ "$mode" = enabled ]; then
+        mergepath_merge_queue_verify_promotion_prerequisite \
+          "$3" owner/repo main nathanjohnpayne "$5" || exit
+      fi
+      printf "%s\n" "$mode"
+    ' bash "$ROOT/scripts/lib/review-policy-scalar.sh" \
+      "$ROOT/scripts/lib/merge-queue-protection.sh" "$CANARY_CONFIG" \
+      "$OTHER_HEAD" "$BASE_SHA"
+}
+
+: > "$TMP/transition-gh.log"
+expect_nonzero "enabled transition requires the configured canary to be merged" \
+  transition_with_prerequisite "$TRANSITION_ENABLED_POLICY"
+if grep -qF 'repos/owner/repo/pulls/7' "$TMP/transition-gh.log"; then
+  pass "enabled transition evaluated the merged-canary prerequisite"
+else
+  fail "enabled transition skipped the merged-canary prerequisite"
+fi
+: > "$TMP/transition-gh.log"
+expect_output "disabled rollback does not require the canary to be merged" \
+  disabled transition_with_prerequisite "$TRANSITION_DISABLED_POLICY"
+if grep -qF 'repos/owner/repo/pulls/7' "$TMP/transition-gh.log"; then
+  fail "disabled rollback unexpectedly evaluated the merged-canary prerequisite"
+else
+  pass "disabled rollback skipped the merged-canary prerequisite"
+fi
+
+# Authorization selection is tested independently of the bridge so failures
+# identify whether evidence selection or later queue validation regressed.
+direct_timeline=$(jq -cn --arg repo "$REPO" --argjson pr "$PR" \
+  --arg at "$ENQUEUED_AT" --arg author "$AUTHOR" --arg queue "$QUEUE_ID" '{
+    repository:$repo,pr_id:"PR1",pr_number:$pr,total_count:1,has_next:false,
+    items:[{kind:"added_to_queue",id:"QUEUE-EVENT",created_at:$at,
+      actor:$author,enqueuer:$author,queue_id:$queue}]
+  }')
+expect_output "direct governing-author queue event authorizes without a marker" direct-queue \
+  bash -c '. "$1"; mergepath_merge_queue_select_authorization "[]" "$2" "$3" 7 "$4" main "$5" "$6" "$7" "$8" "${9}" | jq -r .kind' \
+  bash "$ROOT/scripts/lib/merge-queue-authorization.sh" "$direct_timeline" "$REPO" \
+  "$HEAD_SHA" "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+
+foreign_direct=$(printf '%s' "$direct_timeline" | jq -c '.items[0].enqueuer="mallory"')
+expect_nonzero "foreign direct enqueuer is not authorization" \
+  mergepath_merge_queue_select_authorization "[]" "$foreign_direct" "$REPO" \
+  "$PR" "$HEAD_SHA" main "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" \
+  "$ACTIVATED_AT" SQUASH
+
+foreign_direct_actor=$(printf '%s' "$direct_timeline" | jq -c \
+  '.items[0].actor="mallory"')
+expect_nonzero "foreign actor cannot authorize a direct queue action" \
+  mergepath_merge_queue_select_authorization "[]" "$foreign_direct_actor" \
+  "$REPO" "$PR" "$HEAD_SHA" main "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" \
+  "$ACTIVATED_AT" SQUASH
+
+system_direct_actor=$(printf '%s' "$direct_timeline" | jq -c \
+  '.items[0].actor="github-merge-queue[bot]"')
+expect_nonzero "system actor cannot substitute for the author on a direct action" \
+  mergepath_merge_queue_select_authorization "[]" "$system_direct_actor" \
+  "$REPO" "$PR" "$HEAD_SHA" main "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" \
+  "$ACTIVATED_AT" SQUASH
+
+preactivation_timeline=$(printf '%s' "$direct_timeline" | jq -c \
+  '.items = [{kind:"auto_merge_enabled",id:"OLD-ARM",
+    created_at:"2025-12-31T23:59:59Z",actor:"nathanjohnpayne",
+    enabler:"nathanjohnpayne",method:"SQUASH"}] + .items |
+    .total_count=2')
+expect_nonzero "pre-activation enable history prevents direct authorization" \
+  mergepath_merge_queue_select_authorization "[]" "$preactivation_timeline" \
+  "$REPO" "$PR" "$HEAD_SHA" main "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" \
+  "$ACTIVATED_AT" SQUASH
+
+disabled_then_direct_timeline=$(printf '%s' "$direct_timeline" | jq -c \
+  --arg armed "$ARMED_AT" '
+  .items = [{kind:"auto_merge_enabled",id:"OLD-ARM",created_at:$armed,
+    actor:"nathanjohnpayne",enabler:"nathanjohnpayne",method:"SQUASH"},{
+    kind:"auto_merge_disabled",id:"DISABLE-BEFORE-DIRECT",
+    created_at:"2026-01-02T12:00:00Z",actor:"nathanjohnpayne",
+    disabler:"nathanjohnpayne",reason:"",reason_code:""
+  }] + .items | .total_count=3')
+expect_output "a disable returns a later native queue action to direct authorization" \
+  direct-queue bash -c \
+  '. "$1"; mergepath_merge_queue_select_authorization "[]" "$2" "$3" 7 "$4" main "$5" "$6" "$7" "$8" "${9}" | jq -r .kind' \
+  bash "$ROOT/scripts/lib/merge-queue-authorization.sh" \
+  "$disabled_then_direct_timeline" "$REPO" "$HEAD_SHA" "$AUTHOR" \
+  "$QUEUE_ID" "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+
+auto_timeline=$(jq -cn --arg repo "$REPO" --argjson pr "$PR" \
+  --arg armed "$ARMED_AT" --arg queued "$ENQUEUED_AT" \
+  --arg author "$AUTHOR" --arg queue "$QUEUE_ID" '{
+    repository:$repo,pr_id:"PR1",pr_number:$pr,total_count:2,has_next:false,
+    items:[
+      {kind:"auto_merge_enabled",id:"ARM-EVENT",created_at:$armed,
+       actor:$author,enabler:$author,method:"SQUASH"},
+      {kind:"added_to_queue",id:"QUEUE-EVENT",created_at:$queued,
+       actor:$author,enqueuer:$author,queue_id:$queue}
+    ]
+  }')
+auth_marker=$(jq -cn --arg author "$AUTHOR" --arg repo "$REPO" \
+  --argjson pr "$PR" --arg head "$HEAD_SHA" --arg armed "$ARMED_AT" \
+  --arg base "$BASE_SHA" '{
+    _comment_id:55,_comment_url:"https://example.test/55",_comment_author:$author,
+    kind:"auto-merge-authorization",repository:$repo,pr:$pr,head:$head,
+    base_ref:"main",enabled_by:$author,source_event_id:"ARM-EVENT",
+    source_event_created_at:$armed,authorized_base:$base,merge_method:"SQUASH"
+  }')
+markers=$(jq -cn --argjson marker "$auth_marker" '[$marker]')
+capture mergepath_merge_queue_select_authorization "$markers" "$auto_timeline" \
+  "$REPO" "$PR" "$HEAD_SHA" main "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" \
+  "$ACTIVATED_AT" SQUASH
+if [ "$CAPTURE_RC" -eq 0 ] && [ "$(printf '%s' "$CAPTURE_OUTPUT" | jq -r .kind)" = auto-merge ]; then
+  pass "source-to-entry interval permits exactly the selected Added event"
+else
+  fail "exact-head native auto-merge marker was not selected"
+fi
+
+deferred_system_actor_timeline=$(printf '%s' "$auto_timeline" | jq -c \
+  '.items[1].actor="github-merge-queue[bot]"')
+expect_output "deferred exact-marker authorization permits the native system actor" \
+  auto-merge bash -c \
+  '. "$1"; mergepath_merge_queue_select_authorization "$2" "$3" "$4" 7 "$5" main "$6" "$7" "$8" "$9" "${10}" | jq -r .kind' \
+  bash "$ROOT/scripts/lib/merge-queue-authorization.sh" "$markers" \
+  "$deferred_system_actor_timeline" "$REPO" "$HEAD_SHA" "$AUTHOR" \
+  "$QUEUE_ID" "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+
+filtered_auto_timeline=$(printf '%s' "$auto_timeline" | jq -c \
+  '.total_count=15')
+expect_output "authorization accepts a complete itemTypes-filtered timeline" \
+  auto-merge bash -c \
+  '. "$1"; mergepath_merge_queue_select_authorization "$2" "$3" "$4" 7 "$5" main "$6" "$7" "$8" "$9" "${10}" | jq -r .kind' \
+  bash "$ROOT/scripts/lib/merge-queue-authorization.sh" "$markers" \
+  "$filtered_auto_timeline" "$REPO" "$HEAD_SHA" "$AUTHOR" "$QUEUE_ID" \
+  "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+expect_output "recorder source selection accepts a filtered timeline totalCount" \
+  ARM-EVENT bash -c \
+  '. "$1"; mergepath_merge_queue_select_source_auto_event "$2" "$3" 7 "$4" "$5" "$6" | jq -r .id' \
+  bash "$ROOT/scripts/lib/merge-queue-authorization.sh" \
+  "$filtered_auto_timeline" "$REPO" "$ARMED_AT" "$AUTHOR" SQUASH
+
+reenabled_timeline=$(printf '%s' "$auto_timeline" | jq -c '
+  .items = [.items[0],{
+    kind:"auto_merge_disabled",id:"DISABLE-BEFORE-REARM",
+    created_at:"2026-01-02T12:00:00Z",actor:"nathanjohnpayne",
+    disabler:"nathanjohnpayne",reason:"",reason_code:""
+  },{
+    kind:"auto_merge_enabled",id:"LATEST-ARM",
+    created_at:"2026-01-02T18:00:00Z",actor:"nathanjohnpayne",
+    enabler:"nathanjohnpayne",method:"SQUASH"
+  },.items[1]] | .total_count=4')
+expect_nonzero "re-enable after disable rejects a marker for the older arm" \
+  mergepath_merge_queue_select_authorization "$markers" "$reenabled_timeline" \
+  "$REPO" "$PR" "$HEAD_SHA" main "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" \
+  "$ACTIVATED_AT" SQUASH
+fresh_reenabled_markers=$(printf '%s' "$markers" | jq -c '
+  .[0].source_event_id="LATEST-ARM" |
+  .[0].source_event_created_at="2026-01-02T18:00:00Z"')
+expect_output "re-enable after disable accepts only the latest exact marker" \
+  auto-merge bash -c \
+  '. "$1"; mergepath_merge_queue_select_authorization "$2" "$3" "$4" 7 "$5" main "$6" "$7" "$8" "$9" "${10}" | jq -r .kind' \
+  bash "$ROOT/scripts/lib/merge-queue-authorization.sh" \
+  "$fresh_reenabled_markers" "$reenabled_timeline" "$REPO" "$HEAD_SHA" \
+  "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+
+intervening_added_timeline=$(printf '%s' "$auto_timeline" | jq -c '
+  .items = [.items[0],{
+    kind:"added_to_queue",id:"INTERVENING-QUEUE-EVENT",
+    created_at:"2026-01-02T12:00:00Z",actor:"nathanjohnpayne",
+    enqueuer:"nathanjohnpayne",queue_id:"OLD-QUEUE"
+  },.items[1]] | .total_count=3')
+expect_nonzero "another Added event between source and selected entry consumes the marker" \
+  mergepath_merge_queue_select_authorization "$markers" \
+  "$intervening_added_timeline" "$REPO" "$PR" "$HEAD_SHA" main \
+  "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+
+force_push_back_timeline=$(printf '%s' "$auto_timeline" | jq -c \
+  --arg a "$HEAD_SHA" --arg b "$OTHER_HEAD" '
+  .items = [.items[0],{
+    kind:"head_force_pushed",id:"FORCE-A-TO-B",
+    created_at:"2026-01-02T12:00:00Z",actor:"nathanjohnpayne",
+    before:$a,after:$b
+  },{
+    kind:"head_force_pushed",id:"FORCE-B-TO-A",
+    created_at:"2026-01-02T13:00:00Z",actor:"nathanjohnpayne",
+    before:$b,after:$a
+  },.items[1]] | .total_count=4')
+expect_nonzero "A-to-B-to-A force push cannot revive an old exact-head marker" \
+  mergepath_merge_queue_select_authorization "$markers" \
+  "$force_push_back_timeline" "$REPO" "$PR" "$HEAD_SHA" main \
+  "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+
+post_entry_commit_timeline=$(printf '%s' "$auto_timeline" | jq -c \
+  --arg head "$HEAD_SHA" '
+  .items += [{kind:"head_commit",id:"POST-ENTRY-COMMIT",oid:$head}] |
+  .total_count=3')
+expect_nonzero "head commit after the selected Added event revokes authorization" \
+  mergepath_merge_queue_select_authorization "$markers" \
+  "$post_entry_commit_timeline" "$REPO" "$PR" "$HEAD_SHA" main \
+  "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+
+deleted_after_source_timeline=$(printf '%s' "$auto_timeline" | jq -c '
+  .items = [.items[0],{
+    kind:"head_deleted",id:"HEAD-DELETED",
+    created_at:"2026-01-02T12:00:00Z",actor:"nathanjohnpayne",
+    head_ref:"topic"
+  },.items[1]] | .total_count=3')
+expect_nonzero "head-ref deletion after a deferred source consumes its marker" \
+  mergepath_merge_queue_select_authorization "$markers" \
+  "$deleted_after_source_timeline" "$REPO" "$PR" "$HEAD_SHA" main \
+  "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+
+restored_after_source_timeline=$(printf '%s' "$auto_timeline" | jq -c '
+  .items = [.items[0],{
+    kind:"head_restored",id:"HEAD-RESTORED",
+    created_at:"2026-01-02T13:00:00Z",actor:"nathanjohnpayne"
+  },.items[1]] | .total_count=3')
+expect_nonzero "head-ref restoration after a deferred source consumes its marker" \
+  mergepath_merge_queue_select_authorization "$markers" \
+  "$restored_after_source_timeline" "$REPO" "$PR" "$HEAD_SHA" main \
+  "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+
+changed_head_markers=$(printf '%s' "$markers" | jq -c \
+  --arg head "$OTHER_HEAD" '.[0].head=$head')
+expect_nonzero "changed-head native marker is rejected" \
+  mergepath_merge_queue_select_authorization "$changed_head_markers" "$auto_timeline" \
+  "$REPO" "$PR" "$HEAD_SHA" main "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" \
+  "$ACTIVATED_AT" SQUASH
+
+# The promotion PR number may remain predeclared while its head changes, but
+# authority never follows the PR number. A previous-head marker cannot bind
+# the later queue action; the author must create a fresh native action whose
+# exact-head marker matches the new generation.
+promotion_timeline=$(printf '%s' "$auto_timeline" | jq -c '.pr_number=8')
+stale_promotion_markers=$(printf '%s' "$markers" | jq -c \
+  '.[0].pr=8')
+expect_nonzero "changed promotion head rejects the previous action marker" \
+  mergepath_merge_queue_select_authorization "$stale_promotion_markers" \
+  "$promotion_timeline" "$REPO" 8 "$OTHER_HEAD" main "$AUTHOR" "$QUEUE_ID" \
+  "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+fresh_promotion_markers=$(printf '%s' "$stale_promotion_markers" | jq -c \
+  --arg head "$OTHER_HEAD" '.[0].head=$head')
+capture mergepath_merge_queue_select_authorization "$fresh_promotion_markers" \
+  "$promotion_timeline" "$REPO" 8 "$OTHER_HEAD" main "$AUTHOR" "$QUEUE_ID" \
+  "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+if [ "$CAPTURE_RC" -eq 0 ] \
+  && [ "$(printf '%s' "$CAPTURE_OUTPUT" | jq -r .kind)" = auto-merge ]; then
+  pass "fresh exact-head promotion action marker is accepted"
+else
+  fail "fresh exact-head promotion marker was not accepted: $CAPTURE_OUTPUT"
+fi
+
+blocked_timeline=$(printf '%s' "$auto_timeline" | jq -c \
+  '.items += [{kind:"labeled",id:"BLOCK",created_at:"2026-01-04T00:00:00Z",actor:"nathanjohnpayne",label:"human-hold"}] | .total_count=3')
+expect_nonzero "blocking label after source event consumes authorization" \
+  mergepath_merge_queue_select_authorization "$markers" "$blocked_timeline" \
+  "$REPO" "$PR" "$HEAD_SHA" main "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" \
+  "$ACTIVATED_AT" SQUASH
+
+post_entry_disabled_timeline=$(printf '%s' "$auto_timeline" | jq -c '
+  .items += [{kind:"auto_merge_disabled",id:"POST-ENTRY-DISABLE",
+    created_at:"2026-01-04T00:00:00Z",actor:"nathanjohnpayne",
+    disabler:"nathanjohnpayne",reason:"",reason_code:""}] |
+  .total_count=3')
+expect_nonzero "disable event after the selected Added event revokes authorization" \
+  mergepath_merge_queue_select_authorization "$markers" \
+  "$post_entry_disabled_timeline" "$REPO" "$PR" "$HEAD_SHA" main \
+  "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" "$ACTIVATED_AT" SQUASH
+
+rearmed_timeline=$(printf '%s' "$auto_timeline" | jq -c \
+  '.items += [{kind:"auto_merge_enabled",id:"NEW-ARM",created_at:"2026-01-04T00:00:00Z",actor:"nathanjohnpayne",enabler:"nathanjohnpayne"}] | .total_count=3')
+expect_nonzero "later native arm does not reuse an earlier marker" \
+  mergepath_merge_queue_select_authorization "$markers" "$rearmed_timeline" \
+  "$REPO" "$PR" "$HEAD_SHA" main "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" \
+  "$ACTIVATED_AT" SQUASH
+
+same_second_blocked=$(printf '%s' "$auto_timeline" | jq -c \
+  --arg at "$ENQUEUED_AT" '
+  .items += [{kind:"labeled",id:"SAME-SECOND-BLOCK",created_at:$at,
+    actor:"nathanjohnpayne",label:"needs-human-review"}] | .total_count=3')
+expect_nonzero "connection order rejects a same-second later blocker" \
+  mergepath_merge_queue_select_authorization "$markers" "$same_second_blocked" \
+  "$REPO" "$PR" "$HEAD_SHA" main "$AUTHOR" "$QUEUE_ID" "$ENQUEUED_AT" \
+  "$ACTIVATED_AT" SQUASH
+
+# Prove the timeline reader follows GraphQL cursors. The queue event is only
+# on page two, so an unpaginated implementation cannot select authorization.
+mkdir -p "$TMP/page-bin"
+cat > "$TMP/page-bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${STUB_DIR:?}/page-gh.log"
+if [[ " $* " == *" after=cursor-one "* ]]; then
+  printf '%s\n' "$TIMELINE_PAGE_TWO"
+else
+  printf '%s\n' "$TIMELINE_PAGE_ONE"
+fi
+STUB
+chmod +x "$TMP/page-bin/gh"
+TIMELINE_PAGE_ONE=$(jq -cn --arg repo "$REPO" --arg armed "$ARMED_AT" \
+  --arg author "$AUTHOR" --arg head "$HEAD_SHA" \
+  '{data:{repository:{nameWithOwner:$repo,
+  pullRequest:{id:"PR1",number:7,timelineItems:{totalCount:15,
+  pageInfo:{hasNextPage:true,endCursor:"cursor-one"},nodes:[
+  {__typename:"AutoMergeEnabledEvent",id:"ARM-MERGE",createdAt:$armed,
+   actor:{login:$author},enabler:{login:$author}},
+  {__typename:"AutoSquashEnabledEvent",id:"ARM-SQUASH",createdAt:$armed,
+   actor:{login:$author},enabler:{login:$author}},
+  {__typename:"AutoRebaseEnabledEvent",id:"ARM-REBASE",createdAt:$armed,
+   actor:{login:$author},enabler:{login:$author}},
+  {__typename:"PullRequestCommit",id:"HEAD-COMMIT",commit:{oid:$head}}]}}}}}')
+TIMELINE_PAGE_TWO=$(jq -cn --arg repo "$REPO" --arg queued "$ENQUEUED_AT" \
+  --arg author "$AUTHOR" --arg queue "$QUEUE_ID" --arg before "$HEAD_SHA" \
+  --arg after "$OTHER_HEAD" '{data:{repository:{nameWithOwner:$repo,
+  pullRequest:{id:"PR1",number:7,timelineItems:{totalCount:15,
+  pageInfo:{hasNextPage:false,endCursor:null},nodes:[
+  {__typename:"HeadRefForcePushedEvent",id:"HEAD-FORCE",createdAt:$queued,
+   actor:{login:$author},beforeCommit:{oid:$before},afterCommit:{oid:$after}},
+  {__typename:"HeadRefDeletedEvent",id:"HEAD-DELETED",createdAt:$queued,
+   actor:{login:$author},headRefName:"topic"},
+  {__typename:"HeadRefRestoredEvent",id:"HEAD-RESTORED",createdAt:$queued,
+   actor:{login:$author}},
+  {__typename:"AutoMergeDisabledEvent",id:"ARM-DISABLED",createdAt:$queued,
+   actor:{login:$author},disabler:{login:$author}},
+  {__typename:"AddedToMergeQueueEvent",id:"QUEUE-EVENT",createdAt:$queued,
+   actor:{login:$author},enqueuer:{login:$author},mergeQueue:{id:$queue}}]}}}}}')
+export STUB_DIR="$TMP" TIMELINE_PAGE_ONE TIMELINE_PAGE_TWO
+: > "$TMP/page-gh.log"
+capture env PATH="$TMP/page-bin:$PATH" bash -c \
+  '. "$1"; mergepath_merge_queue_read_auth_timeline owner/repo 7' \
+  bash "$ROOT/scripts/lib/merge-queue-authorization.sh"
+if [ "$CAPTURE_RC" -eq 0 ] \
+  && printf '%s' "$CAPTURE_OUTPUT" | jq -e '
+    .total_count == 15 and (.items | length) == 9 and
+    ([.items[] | select(.kind == "auto_merge_enabled") |
+      .method] == ["MERGE","SQUASH","REBASE"]) and
+    ([.items[] | select(.kind == "auto_merge_disabled") | .id] ==
+      ["ARM-DISABLED"]) and
+    ([.items[] | select(.kind == "head_commit") | .id] ==
+      ["HEAD-COMMIT"]) and
+    ([.items[] | select(.kind == "head_force_pushed") | .id] ==
+      ["HEAD-FORCE"]) and
+    ([.items[] | select(.kind == "head_deleted") | .id] ==
+      ["HEAD-DELETED"]) and
+    ([.items[] | select(.kind == "head_restored") | .id] ==
+      ["HEAD-RESTORED"])
+  ' >/dev/null 2>&1 \
+  && grep -qF 'after=cursor-one' "$TMP/page-gh.log"; then
+  pass "timeline paginates and normalizes every item in the complete connection"
+else
+  fail "timeline normalization/pagination did not match the live schema ($CAPTURE_OUTPUT)"
+fi
+
+TIMELINE_ALL_PAGE_TWO=$TIMELINE_PAGE_TWO
+TIMELINE_PAGE_TWO=$(printf '%s' "$TIMELINE_PAGE_TWO" | jq -c '
+  .data.repository.pullRequest.timelineItems.nodes |= [.[-1]]')
+export TIMELINE_PAGE_ONE TIMELINE_PAGE_TWO
+capture env PATH="$TMP/page-bin:$PATH" bash -c \
+  '. "$1"; mergepath_merge_queue_read_auth_timeline owner/repo 7' \
+  bash "$ROOT/scripts/lib/merge-queue-authorization.sh"
+if [ "$CAPTURE_RC" -eq 0 ] \
+    && printf '%s' "$CAPTURE_OUTPUT" | jq -e '
+      .total_count == 15 and (.items | length) == 5 and
+      .has_next == false and .items[-1].kind == "added_to_queue"
+    ' >/dev/null 2>&1; then
+  pass "timeline accepts 15 unfiltered totalCount with five filtered nodes"
+else
+  fail "timeline rejected a complete filtered connection: $CAPTURE_OUTPUT"
+fi
+TIMELINE_PAGE_TWO=$TIMELINE_ALL_PAGE_TWO
+export TIMELINE_PAGE_TWO
+
+TIMELINE_PAGE_TWO_LOOP=$(printf '%s' "$TIMELINE_PAGE_TWO" | jq -c '
+  .data.repository.pullRequest.timelineItems.pageInfo = {
+    hasNextPage:true,endCursor:"cursor-one"
+  }')
+export TIMELINE_PAGE_TWO_LOOP
+TIMELINE_PAGE_TWO_SAVED=$TIMELINE_PAGE_TWO
+TIMELINE_PAGE_TWO=$TIMELINE_PAGE_TWO_LOOP
+export TIMELINE_PAGE_TWO
+expect_nonzero "timeline rejects a repeated pagination cursor" env \
+  PATH="$TMP/page-bin:$PATH" bash -c \
+  '. "$1"; mergepath_merge_queue_read_auth_timeline owner/repo 7' \
+  bash "$ROOT/scripts/lib/merge-queue-authorization.sh"
+TIMELINE_PAGE_TWO=$TIMELINE_PAGE_TWO_SAVED
+export TIMELINE_PAGE_TWO
+
+# Full-script fixture tree. The shipping bridge and recorder run unchanged;
+# only GitHub, git, and the already-tested subordinate gates are controlled.
+FIXTURE_ROOT="$TMP/root"
+mkdir -p "$FIXTURE_ROOT/.github" "$FIXTURE_ROOT/scripts/lib" \
+  "$FIXTURE_ROOT/scripts/workflow" "$TMP/integration-bin"
+cp "$ROOT/scripts/workflow/merge-group-required-checks.sh" \
+  "$FIXTURE_ROOT/scripts/workflow/merge-group-required-checks.sh"
+cp "$ROOT/scripts/workflow/merge-queue-required-admission.sh" \
+  "$FIXTURE_ROOT/scripts/workflow/merge-queue-required-admission.sh"
+cp "$ROOT/scripts/workflow/record-merge-queue-authorization.sh" \
+  "$FIXTURE_ROOT/scripts/workflow/record-merge-queue-authorization.sh"
+for lib in gh-api-array.sh blocking-labels.sh merge-queue-authorization.sh \
+  merge-queue-protection.sh review-policy-scalar.sh; do
+  cp "$ROOT/scripts/lib/$lib" "$FIXTURE_ROOT/scripts/lib/$lib"
+done
+
+cat > "$TMP/integration-bin/git" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'git' >> "${STUB_DIR:?}/git.log"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$STUB_DIR/git.log"; done
+printf '\n' >> "$STUB_DIR/git.log"
+if [ "${1:-}" = -C ]; then
+  shift 2
+fi
+if [ "${1:-}" = rev-parse ] && [ "${2:-}" = HEAD ]; then
+  printf '%s\n' "${STUB_GIT_HEAD:?}"
+  exit 0
+fi
+if [ "${1:-}" = rev-parse ] && [ "${2:-}" = --verify ]; then
+  verify_rc=${STUB_GIT_VERIFY_RC:-0}
+  [ "$verify_rc" -eq 0 ] || exit "$verify_rc"
+  printf '%s\n' "${STUB_GIT_VERIFY_OUTPUT:-${STUB_GIT_HEAD:?}}"
+  exit 0
+fi
+if [ "${1:-}" = diff ] && [ "${2:-}" = --quiet ] \
+    && [ "${3:-}" = --no-ext-diff ]; then
+  exit "${STUB_GIT_DIFF_RC:-0}"
+fi
+echo "unexpected git call: $*" >&2
+exit 90
+STUB
+chmod +x "$TMP/integration-bin/git"
+
+cat > "$TMP/integration-bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'gh' >> "${STUB_DIR:?}/gh.log"
+for arg in "$@"; do printf '\t%s' "$arg" >> "$STUB_DIR/gh.log"; done
+printf '\n' >> "$STUB_DIR/gh.log"
+[ "$1" = api ] || { echo "unexpected gh call: $*" >&2; exit 90; }
+shift
+paginate=0
+if [ "${1:-}" = --paginate ]; then paginate=1; shift; fi
+if [ "${1:-}" = user ]; then
+  printf '%s\n' "${STUB_LOGIN:-nathanjohnpayne}"
+  exit 0
+fi
+if [ "${1:-}" = graphql ]; then
+  case "$*" in
+    *entries*)
+      count=$(cat "$STUB_DIR/queue-count"); count=$((count + 1));
+      printf '%s\n' "$count" > "$STUB_DIR/queue-count"
+      printf 'queue-%s\n' "$count" >> "$STUB_DIR/events.log"
+      if [ "$count" -gt 1 ] && [ -n "${STUB_QUEUE_FINAL:-}" ]; then
+        printf '%s\n' "$STUB_QUEUE_FINAL"
+      else
+        printf '%s\n' "$STUB_QUEUE"
+      fi
+      ;;
+    *autoMergeRequest*)
+      count=$(cat "$STUB_DIR/auto-request-count"); count=$((count + 1));
+      printf '%s\n' "$count" > "$STUB_DIR/auto-request-count"
+      printf 'auto-request-%s\n' "$count" >> "$STUB_DIR/events.log"
+      if [ "$count" -gt 1 ] && [ -n "${STUB_AUTO_REQUEST_FINAL:-}" ]; then
+        printf '%s\n' "$STUB_AUTO_REQUEST_FINAL"
+      else
+        printf '%s\n' "$STUB_AUTO_REQUEST"
+      fi
+      ;;
+    *timelineItems*)
+      count=$(cat "$STUB_DIR/timeline-count"); count=$((count + 1));
+      printf '%s\n' "$count" > "$STUB_DIR/timeline-count"
+      printf 'timeline-%s\n' "$count" >> "$STUB_DIR/events.log"
+      if [ "$count" -gt 1 ] && [ -n "${STUB_TIMELINE_FINAL:-}" ]; then
+        printf '%s\n' "$STUB_TIMELINE_FINAL"
+      else
+        printf '%s\n' "$STUB_TIMELINE"
+      fi
+      ;;
+    *branchProtectionRules*)
+      count=$(cat "$STUB_DIR/topology-count"); count=$((count + 1));
+      printf '%s\n' "$count" > "$STUB_DIR/topology-count"
+      printf 'topology-%s\n' "$count" >> "$STUB_DIR/events.log"
+      if [ "$count" -gt 1 ] && [ -n "${STUB_TOPOLOGY_FINAL:-}" ]; then
+        printf '%s\n' "$STUB_TOPOLOGY_FINAL"
+      else
+        printf '%s\n' "$STUB_TOPOLOGY"
+      fi
+      ;;
+    *) echo "unexpected graphql query" >&2; exit 90 ;;
+  esac
+  exit 0
+fi
+endpoint=${1:-}
+case "$endpoint" in
+  repos/owner/repo)
+    count=$(cat "$STUB_DIR/target-repo-count"); count=$((count + 1));
+    printf '%s\n' "$count" > "$STUB_DIR/target-repo-count"
+    printf 'target-source-%s\n' "$count" >> "$STUB_DIR/events.log"
+    if [ "$count" -gt 1 ] && [ -n "${STUB_TARGET_METADATA_FINAL:-}" ]; then
+      printf '%s\n' "$STUB_TARGET_METADATA_FINAL"
+    else
+      printf '%s\n' "$STUB_TARGET_METADATA"
+    fi
+    ;;
+  repos/owner/mergepath-policy)
+    count=$(cat "$STUB_DIR/source-repo-count"); count=$((count + 1));
+    printf '%s\n' "$count" > "$STUB_DIR/source-repo-count"
+    printf 'workflow-source-%s\n' "$count" >> "$STUB_DIR/events.log"
+    if [ "$count" -gt 1 ] && [ -n "${STUB_SOURCE_METADATA_FINAL:-}" ]; then
+      printf '%s\n' "$STUB_SOURCE_METADATA_FINAL"
+    else
+      printf '%s\n' "$STUB_SOURCE_METADATA"
+    fi
+    ;;
+  repos/owner/repo/rules/branches/main*)
+    count=$(cat "$STUB_DIR/effective-rules-count"); count=$((count + 1));
+    printf '%s\n' "$count" > "$STUB_DIR/effective-rules-count"
+    printf 'effective-rules-%s\n' "$count" >> "$STUB_DIR/events.log"
+    if [ "$count" -gt 1 ] && [ -n "${STUB_EFFECTIVE_RULES_FINAL:-}" ]; then
+      printf '%s\n' "$STUB_EFFECTIVE_RULES_FINAL"
+    else
+      printf '%s\n' "$STUB_EFFECTIVE_RULES"
+    fi
+    ;;
+  repos/owner/repo/issues/7/labels*) printf '%s\n' "${STUB_LABELS:-[]}" ;;
+  repos/owner/repo/issues/7/comments*)
+    printf '%s\n' "${STUB_COMMENTS:-[]}"
+    if [ "$paginate" -eq 1 ] && [ -n "${STUB_COMMENTS_PAGE_TWO:-}" ]; then
+      printf '%s\n' "$STUB_COMMENTS_PAGE_TWO"
+    fi
+    ;;
+  repos/owner/repo/pulls/7/files*)
+    if [ -n "${STUB_CHANGED_FILES_RAW:-}" ]; then
+      printf '%s\n' "$STUB_CHANGED_FILES_RAW"
+    else
+      printf '%s\n' "${STUB_CHANGED_FILES:-[]}"
+      if [ "$paginate" -eq 1 ] \
+          && [ -n "${STUB_CHANGED_FILES_PAGE_TWO:-}" ]; then
+        printf '%s\n' "$STUB_CHANGED_FILES_PAGE_TWO"
+      fi
+    fi
+    ;;
+  repos/owner/repo/pulls/7)
+    count=$(cat "$STUB_DIR/pr-count"); count=$((count + 1));
+    printf '%s\n' "$count" > "$STUB_DIR/pr-count"
+    printf 'pr-%s\n' "$count" >> "$STUB_DIR/events.log"
+    if [ "$count" -gt 1 ] && [ -n "${STUB_PR_FINAL:-}" ]; then
+      printf '%s\n' "$STUB_PR_FINAL"
+    else
+      printf '%s\n' "$STUB_PR"
+    fi
+    ;;
+  repos/owner/repo/git/ref/heads/gh-readonly-queue/main/pr-7-test)
+    count=$(cat "$STUB_DIR/ref-count"); count=$((count + 1));
+    printf '%s\n' "$count" > "$STUB_DIR/ref-count"
+    printf 'ref-%s\n' "$count" >> "$STUB_DIR/events.log"
+    if [ "$count" -gt 1 ] && [ -n "${STUB_GROUP_REF_FINAL:-}" ]; then
+      printf '%s\n' "$STUB_GROUP_REF_FINAL"
+    else
+      printf '%s\n' "$STUB_GROUP_REF"
+    fi
+    ;;
+  repos/owner/repo/compare/*)
+    ancestor=${endpoint#repos/owner/repo/compare/}; ancestor=${ancestor%%...*}
+    printf '{"status":"identical","base_commit":{"sha":"%s"},"merge_base_commit":{"sha":"%s"}}\n' "$ancestor" "$ancestor"
+    ;;
+  *) echo "unexpected gh endpoint: $endpoint" >&2; exit 90 ;;
+esac
+STUB
+chmod +x "$TMP/integration-bin/gh"
+
+cat > "$FIXTURE_ROOT/scripts/gate-stub.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+name=${0##*/}
+printf '%s\n' "$name $*" >> "${STUB_DIR:?}/gates.log"
+count_file="$STUB_DIR/gate-$name-count"
+count=$(cat "$count_file")
+count=$((count + 1))
+printf '%s\n' "$count" > "$count_file"
+printf 'gate-%s-%s\n' "$name" "$count" >> "$STUB_DIR/events.log"
+case "$name" in
+  validate-pr-body.sh)
+    [ "$count" -eq 1 ] && exit "${STUB_BODY_RC:-0}"
+    exit "${STUB_BODY_FINAL_RC:-${STUB_BODY_RC:-0}}"
+    ;;
+  review-feedback-accounting.sh)
+    [ "$count" -eq 1 ] && exit "${STUB_ACCOUNTING_RC:-0}"
+    exit "${STUB_ACCOUNTING_FINAL_RC:-${STUB_ACCOUNTING_RC:-0}}"
+    ;;
+  resolve-pr-threads.sh)
+    [ "$count" -eq 1 ] && exit "${STUB_THREADS_RC:-0}"
+    exit "${STUB_THREADS_FINAL_RC:-${STUB_THREADS_RC:-0}}"
+    ;;
+  coderabbit-severity-gate.sh)
+    [ "$count" -eq 1 ] && exit "${STUB_CODERABBIT_RC:-0}"
+    exit "${STUB_CODERABBIT_FINAL_RC:-${STUB_CODERABBIT_RC:-0}}"
+    ;;
+  codex-p1-gate.sh)
+    [ "$count" -eq 1 ] && exit "${STUB_CODEX_RC:-0}"
+    exit "${STUB_CODEX_FINAL_RC:-${STUB_CODEX_RC:-0}}"
+    ;;
+  merge-clearance-gate.sh)
+    [ "$count" -eq 1 ] && exit "${STUB_CLEARANCE_RC:-0}"
+    exit "${STUB_CLEARANCE_FINAL_RC:-${STUB_CLEARANCE_RC:-0}}"
+    ;;
+  approval-independence-check.sh)
+    [ "$count" -eq 1 ] && exit "${STUB_INDEPENDENCE_RC:-0}"
+    exit "${STUB_INDEPENDENCE_FINAL_RC:-${STUB_INDEPENDENCE_RC:-0}}"
+    ;;
+  *) exit 90 ;;
+esac
+STUB
+chmod +x "$FIXTURE_ROOT/scripts/gate-stub.sh"
+for gate in validate-pr-body.sh review-feedback-accounting.sh \
+  resolve-pr-threads.sh coderabbit-severity-gate.sh codex-p1-gate.sh \
+  merge-clearance-gate.sh; do
+  ln -s gate-stub.sh "$FIXTURE_ROOT/scripts/$gate"
+done
+ln -s ../gate-stub.sh \
+  "$FIXTURE_ROOT/scripts/workflow/approval-independence-check.sh"
+
+cat > "$FIXTURE_ROOT/scripts/gh-as-author.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'write %s\n' "$*" >> "${STUB_DIR:?}/writes.log"
+echo '{"id":999,"user":{"login":"nathanjohnpayne"},"body":"unexpected"}'
+STUB
+chmod +x "$FIXTURE_ROOT/scripts/gh-as-author.sh"
+
+make_queue() {
+  jq -cn --arg repo "$REPO" --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
+    --arg at "$ENQUEUED_AT" --arg created "$ACTIVATED_AT" \
+    --arg author "$AUTHOR" --arg queue "$QUEUE_ID" \
+    --argjson config "$QUEUE_CONFIG" '{data:{repository:{
+      nameWithOwner:$repo,owner:{__typename:"Organization",login:"owner"},
+      defaultBranchRef:{name:"main",target:{oid:$base}},
+      mergeQueue:{id:$queue,configuration:$config,entries:{totalCount:1,
+        pageInfo:{hasNextPage:false,endCursor:null},nodes:[{
+          id:"ENTRY1",baseCommit:{oid:$base},headCommit:{oid:$head},
+          enqueuedAt:$at,enqueuer:{login:$author},jump:false,solo:true,
+          state:"AWAITING_CHECKS",mergeQueue:{id:$queue},pullRequest:{
+            id:"PR1",number:7,state:"OPEN",isDraft:false,createdAt:$created,
+            headRefOid:$head,
+            baseRefName:"main",stack:null,author:{login:$author},
+            autoMergeRequest:null}}]}}}}}'
+}
+
+PROTECTION=$(jq -cn '{
+  required_status_checks:{strict:true,
+    contexts:["Label Gate","Self-Review Required","CodeRabbit unresolved blocking findings","Codex P1 unresolved threads","Merge clearance gate","lint"],
+    checks:[
+      {context:"Label Gate",app_id:15368},
+      {context:"Self-Review Required",app_id:15368},
+      {context:"CodeRabbit unresolved blocking findings",app_id:15368},
+      {context:"Codex P1 unresolved threads",app_id:15368},
+      {context:"Merge clearance gate",app_id:15368},
+      {context:"lint",app_id:15368}]},
+  enforce_admins:{enabled:true},
+  required_pull_request_reviews:{dismiss_stale_reviews:true,
+    bypass_pull_request_allowances:null},
+  required_conversation_resolution:{enabled:true}
+}')
+
+expect_rc "classic protection accepts exactly six Actions-owned contexts" 0 \
+  mergepath_merge_queue_validate_classic_protection "$PROTECTION"
+SEVENTH_CONTEXT_PROTECTION=$(printf '%s' "$PROTECTION" | jq -c '
+  .required_status_checks.contexts +=
+    ["Merge group required-check authorization"] |
+  .required_status_checks.checks += [{
+    context:"Merge group required-check authorization",app_id:15368
+  }]')
+expect_nonzero "classic protection rejects a merge-group-only seventh context" \
+  mergepath_merge_queue_validate_classic_protection \
+  "$SEVENTH_CONTEXT_PROTECTION"
+FOREIGN_APP_PROTECTION=$(printf '%s' "$PROTECTION" | jq -c '
+  .required_status_checks.checks[0].app_id=999')
+expect_nonzero "classic protection rejects a required context from another app" \
+  mergepath_merge_queue_validate_classic_protection "$FOREIGN_APP_PROTECTION"
+
+TOPOLOGY_GRAPH=$(jq -cn --arg repo "$REPO" --arg base "$BASE_SHA" \
+  --arg author "$AUTHOR" --arg queue "$QUEUE_ID" \
+  --argjson target_id "$TARGET_REPOSITORY_ID" \
+  --argjson config "$QUEUE_CONFIG" '{viewer_login:$author,
+  repository_id:$target_id,repository:$repo,viewer_permission:"ADMIN",
+  visibility:"PUBLIC",owner_type:"Organization",owner_login:"owner",
+  default_branch:{name:"main",prefix:"refs/heads/",oid:$base},
+  implicit_queue:{id:$queue,repository:$repo,configuration:$config},
+  explicit_queue:{id:$queue,repository:$repo,configuration:$config},
+  protection_rules:{total_count:1,has_next:false,end_cursor:null,nodes:[{
+    pattern:"main",matching_refs:{total_count:1,has_next:false,end_cursor:null,
+      nodes:[{id:"REF1",name:"main",prefix:"refs/heads/",oid:$base}]}}]}}')
+RULESET_DETAIL=$(jq -cn --arg owner owner --arg ref "$WORKFLOW_SOURCE_REF" \
+  --arg sha "$WORKFLOW_SHA" --argjson target "$TARGET_REPOSITORY_ID" \
+  --argjson source "$WORKFLOW_REPOSITORY_ID" --argjson queue "$QUEUE_CONFIG" '{
+  id:333,source_type:"Organization",source:$owner,target:"branch",
+  enforcement:"active",bypass_actors:[],conditions:{
+    ref_name:{include:["~DEFAULT_BRANCH"],exclude:[]},
+    repository_id:{repository_ids:[$target]}},rules:[
+    {type:"merge_queue",parameters:{grouping_strategy:"ALLGREEN",
+      max_entries_to_build:1,max_entries_to_merge:1,min_entries_to_merge:1,
+      merge_method:$queue.mergeMethod,check_response_timeout_minutes:60,
+      min_entries_to_merge_wait_minutes:0}},
+    {type:"workflows",parameters:{do_not_enforce_on_create:false,workflows:[
+      {repository_id:$source,
+       path:".github/workflows/mergepath-merge-queue-authorization.yml",
+       ref:$ref,sha:$sha},
+      {repository_id:$source,
+       path:".github/workflows/mergepath-repo-lint.yml",ref:$ref,sha:$sha}]}}
+  ]}')
+RULESET_SUMMARY=$(jq -cn '[{id:333,source_type:"Organization",
+  source:"owner",enforcement:"active"}]')
+SOURCE_AUTHORIZATION_WORKFLOW=$(jq -cn '{
+  path:".github/workflows/mergepath-merge-queue-authorization.yml",
+  state:"disabled_manually"}')
+SOURCE_REPO_LINT_WORKFLOW=$(jq -cn '{
+  path:".github/workflows/mergepath-repo-lint.yml",state:"disabled_manually"}')
+TOPOLOGY_SNAPSHOT=$(jq -cn --argjson graph "$TOPOLOGY_GRAPH" \
+  --argjson summaries "$RULESET_SUMMARY" --argjson ruleset "$RULESET_DETAIL" \
+  --argjson source "$SOURCE_METADATA" \
+  --argjson authorization_workflow "$SOURCE_AUTHORIZATION_WORKFLOW" \
+  --argjson repo_lint_workflow "$SOURCE_REPO_LINT_WORKFLOW" \
+  --argjson protection "$PROTECTION" \
+  '{graph:$graph,rulesets:$summaries,ruleset:$ruleset,
+    source_repository:$source,
+    source_authorization_workflow:$authorization_workflow,
+    source_repo_lint_workflow:$repo_lint_workflow,protection:$protection}')
+
+expect_rc "admin topology accepts separate target/source IDs and exact two workflows" 0 \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_SNAPSHOT" "$REPO" main \
+  "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+TOPOLOGY_SOURCE_AS_TARGET=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  --argjson id "$WORKFLOW_REPOSITORY_ID" '.graph.repository_id=$id')
+expect_nonzero "admin topology rejects substituting the source ID for target ID" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_SOURCE_AS_TARGET" "$REPO" \
+  main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+RULESET_SOURCE_AS_TARGET=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  --argjson id "$WORKFLOW_REPOSITORY_ID" \
+  '.ruleset.conditions.repository_id.repository_ids=[$id]')
+expect_nonzero "admin topology binds ruleset targeting to the target repository ID" \
+  mergepath_merge_queue_validate_topology "$RULESET_SOURCE_AS_TARGET" "$REPO" \
+  main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+TOPOLOGY_ONE_WORKFLOW=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.ruleset.rules[1].parameters.workflows |= [.[0]]')
+expect_nonzero "admin topology rejects a ruleset with only one required workflow" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_ONE_WORKFLOW" "$REPO" \
+  main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+TOPOLOGY_EXTRA_WORKFLOW=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.ruleset.rules[1].parameters.workflows += [
+    .ruleset.rules[1].parameters.workflows[0] |
+    .path=".github/workflows/extra.yml"]')
+expect_nonzero "admin topology rejects a ruleset with a third required workflow" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_EXTRA_WORKFLOW" "$REPO" \
+  main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+TOPOLOGY_WRONG_SOURCE=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.source_repository.full_name="owner/replaced-policy"')
+expect_nonzero "admin topology binds source-repository metadata by full name" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_WRONG_SOURCE" "$REPO" \
+  main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+TOPOLOGY_FORKED_SOURCE=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.source_repository.fork=true')
+expect_nonzero "admin topology rejects a forked workflow source" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_FORKED_SOURCE" "$REPO" \
+  main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+TOPOLOGY_ARCHIVED_SOURCE=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.source_repository.archived=true')
+expect_nonzero "admin topology rejects an archived workflow source" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_ARCHIVED_SOURCE" "$REPO" \
+  main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+TOPOLOGY_DISABLED_SOURCE=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.source_repository.disabled=true')
+expect_nonzero "admin topology rejects a disabled workflow source repository" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_DISABLED_SOURCE" "$REPO" \
+  main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+TOPOLOGY_PERSONAL_SOURCE=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.source_repository.owner.type="User"')
+expect_nonzero "admin topology requires organization-owned workflow source metadata" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_PERSONAL_SOURCE" "$REPO" \
+  main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+TOPOLOGY_PRIVATE_SOURCE=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.source_repository.visibility="private"')
+expect_nonzero "admin topology rejects a private workflow source for a public target" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_PRIVATE_SOURCE" "$REPO" \
+  main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+TOPOLOGY_ACTIVE_SOURCE_WORKFLOW=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.source_authorization_workflow.state="active"')
+expect_nonzero "admin topology requires the source authorization workflow disabled locally" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_ACTIVE_SOURCE_WORKFLOW" \
+  "$REPO" main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" \
+  "$ENABLED_CONFIG"
+TOPOLOGY_ACTIVE_REPO_LINT_SOURCE=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.source_repo_lint_workflow.state="active"')
+expect_nonzero "admin topology requires the source repo-lint workflow disabled locally" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_ACTIVE_REPO_LINT_SOURCE" \
+  "$REPO" main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" \
+  "$ENABLED_CONFIG"
+TOPOLOGY_WRONG_SOURCE_WORKFLOW_PATH=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.source_repo_lint_workflow.path=".github/workflows/replaced.yml"')
+expect_nonzero "admin topology binds both source workflow metadata paths exactly" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_WRONG_SOURCE_WORKFLOW_PATH" \
+  "$REPO" main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" \
+  "$ENABLED_CONFIG"
+TOPOLOGY_WRONG_AUTH_WORKFLOW_PATH=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.source_authorization_workflow.path=".github/workflows/replaced.yml"')
+expect_nonzero "admin topology binds the source authorization workflow path exactly" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_WRONG_AUTH_WORKFLOW_PATH" \
+  "$REPO" main "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" \
+  "$ENABLED_CONFIG"
+TOPOLOGY_WRONG_SHA=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  --arg sha "$OTHER_HEAD" '.ruleset.rules[1].parameters.workflows[0].sha=$sha')
+expect_nonzero "admin topology rejects one required workflow at another SHA" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_WRONG_SHA" "$REPO" main \
+  "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+TOPOLOGY_BYPASS=$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -c \
+  '.ruleset.bypass_actors=[{actor_id:1}]')
+expect_nonzero "admin topology rejects a required-workflow ruleset bypass" \
+  mergepath_merge_queue_validate_topology "$TOPOLOGY_BYPASS" "$REPO" main \
+  "$AUTHOR" "$BASE_SHA" "$QUEUE_ID" "$QUEUE_CONFIG" "$ENABLED_CONFIG"
+
+TOPOLOGY_RAW=$(jq -cn --arg repo "$REPO" --arg base "$BASE_SHA" \
+  --arg author "$AUTHOR" --arg queue "$QUEUE_ID" \
+  --argjson target_id "$TARGET_REPOSITORY_ID" \
+  --argjson config "$QUEUE_CONFIG" '{data:{viewer:{login:$author},repository:{
+    databaseId:$target_id,nameWithOwner:$repo,viewerPermission:"ADMIN",
+    visibility:"PUBLIC",owner:{__typename:"Organization",login:"owner"},
+    defaultBranchRef:{name:"main",prefix:"refs/heads/",target:{oid:$base}},
+    implicitQueue:{id:$queue,repository:{nameWithOwner:$repo},configuration:$config},
+    explicitQueue:{id:$queue,repository:{nameWithOwner:$repo},configuration:$config},
+    branchProtectionRules:{totalCount:1,
+      pageInfo:{hasNextPage:false,endCursor:null},nodes:[{pattern:"main",
+      matchingRefs:{totalCount:1,pageInfo:{hasNextPage:false,endCursor:null},
+      nodes:[{id:"REF1",name:"main",prefix:"refs/heads/",target:{oid:$base}}]}}]}
+  }}}')
+mkdir -p "$TMP/topology-bin"
+cat > "$TMP/topology-bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = api ] || exit 90
+shift
+if [ "${1:-}" = --paginate ]; then shift; fi
+printf '%s\n' "$1" >> "${TOPOLOGY_READ_LOG:?}"
+case "$1" in
+  graphql) printf '%s\n' "$TOPOLOGY_RAW" ;;
+  repos/owner/repo/rulesets*) printf '%s\n' "$RULESET_SUMMARY" ;;
+  orgs/owner/rulesets/333) printf '%s\n' "$RULESET_DETAIL" ;;
+  repositories/222) printf '%s\n' "$SOURCE_METADATA" ;;
+  repos/owner/mergepath-policy/actions/workflows/mergepath-merge-queue-authorization.yml)
+    printf '%s\n' "$SOURCE_AUTHORIZATION_WORKFLOW" ;;
+  repos/owner/mergepath-policy/actions/workflows/mergepath-repo-lint.yml)
+    printf '%s\n' "$SOURCE_REPO_LINT_WORKFLOW" ;;
+  repos/owner/repo/branches/main/protection) printf '%s\n' "$PROTECTION" ;;
+  *) echo "unexpected topology endpoint: $1" >&2; exit 90 ;;
+esac
+STUB
+chmod +x "$TMP/topology-bin/gh"
+export TOPOLOGY_RAW RULESET_SUMMARY RULESET_DETAIL SOURCE_METADATA
+export SOURCE_AUTHORIZATION_WORKFLOW SOURCE_REPO_LINT_WORKFLOW PROTECTION
+export TOPOLOGY_READ_LOG="$TMP/topology-read.log"
+: > "$TOPOLOGY_READ_LOG"
+capture env PATH="$TMP/topology-bin:$PATH" bash -c '
+  . "$1"
+  . "$2"
+  mergepath_merge_queue_read_topology owner/repo main 333 222
+' bash "$ROOT/scripts/lib/gh-api-array.sh" "$ROLLOUT_LIB"
+if [ "$CAPTURE_RC" -eq 0 ] \
+    && [ "$(printf '%s' "$CAPTURE_OUTPUT" | jq -cS .)" = \
+      "$(printf '%s' "$TOPOLOGY_SNAPSHOT" | jq -cS .)" ] \
+    && grep -qxF \
+      'repos/owner/mergepath-policy/actions/workflows/mergepath-merge-queue-authorization.yml' \
+      "$TOPOLOGY_READ_LOG" \
+    && grep -qxF \
+      'repos/owner/mergepath-policy/actions/workflows/mergepath-repo-lint.yml' \
+      "$TOPOLOGY_READ_LOG"; then
+  pass "admin topology reads exact metadata for both disabled source workflows"
+else
+  fail "admin topology did not bind both source workflow metadata endpoints: $CAPTURE_OUTPUT"
+fi
+
+DIRECT_TIMELINE_RAW=$(jq -cn --arg repo "$REPO" --arg at "$ENQUEUED_AT" \
+  --arg author "$AUTHOR" --arg queue "$QUEUE_ID" '{data:{repository:{
+    nameWithOwner:$repo,pullRequest:{id:"PR1",number:7,timelineItems:{
+      totalCount:1,pageInfo:{hasNextPage:false,endCursor:null},nodes:[{
+        __typename:"AddedToMergeQueueEvent",id:"QUEUE-EVENT",createdAt:$at,
+        actor:{login:$author},enqueuer:{login:$author},mergeQueue:{id:$queue}}]
+    }}}}}')
+AUTO_TIMELINE_RAW=$(jq -cn --arg repo "$REPO" --arg armed "$ARMED_AT" \
+  --arg author "$AUTHOR" '{data:{repository:{nameWithOwner:$repo,
+    pullRequest:{id:"PR1",number:7,timelineItems:{totalCount:1,
+      pageInfo:{hasNextPage:false,endCursor:null},nodes:[{
+        __typename:"AutoSquashEnabledEvent",id:"ARM-EVENT",createdAt:$armed,
+        actor:{login:$author},enabler:{login:$author}}]}}}}}')
+
+AUTO_REQUEST_RAW=$(jq -cn --arg repo "$REPO" --arg armed "$ARMED_AT" \
+  --arg created "$ACTIVATED_AT" --arg author "$AUTHOR" \
+  --arg head "$HEAD_SHA" --arg base "$BASE_SHA" '{
+    data:{repository:{nameWithOwner:$repo,pullRequest:{id:"PR1",number:7,
+      state:"OPEN",isDraft:false,createdAt:$created,
+      headRefOid:$head,headRefName:"topic",
+      headRepository:{nameWithOwner:$repo},baseRefName:"main",baseRefOid:$base,
+      baseRepository:{nameWithOwner:$repo,defaultBranchRef:{name:"main"}},
+      author:{login:$author},
+      autoMergeRequest:{enabledAt:$armed,enabledBy:{login:$author},
+        mergeMethod:"SQUASH"}
+    }}}
+  }')
+
+PR_JSON=$(jq -cn --arg repo "$REPO" --arg base "$BASE_SHA" \
+  --arg head "$HEAD_SHA" --arg author "$AUTHOR" '{number:7,state:"open",
+  draft:false,merged:false,
+  changed_files:0,
+  head:{sha:$head,repo:{full_name:$repo}},base:{ref:"main",sha:$base,
+  repo:{full_name:$repo,default_branch:"main"}},user:{login:$author},
+  body:"Authoring-Agent: codex",auto_merge:null}')
+GROUP_REF=$(jq -cn --arg sha "$GROUP_SHA" '{
+  ref:"refs/heads/gh-readonly-queue/main/pr-7-test",
+  object:{type:"commit",sha:$sha}}')
+
+write_enabled_fixture_policy() {
+  cat > "$FIXTURE_ROOT/.github/review-policy.yml" <<EOF
+author_identity: $AUTHOR
+merge_queue_rollout_mode: enabled
+merge_queue_canary_pr: 0
+merge_queue_canary_head: ""
+merge_queue_promotion_pr: 0
+merge_queue_enabled_at: $ACTIVATED_AT
+merge_queue_ruleset_id: 333
+merge_queue_target_repository_id: $TARGET_REPOSITORY_ID
+merge_queue_required_workflow_repository: $WORKFLOW_REPOSITORY
+merge_queue_required_workflow_repository_id: $WORKFLOW_REPOSITORY_ID
+merge_queue_required_workflow_ref: $WORKFLOW_SOURCE_REF
+merge_queue_required_workflow_sha: $WORKFLOW_SHA
+EOF
+}
+
+reset_fixtures() {
+  write_enabled_fixture_policy
+  STUB_QUEUE=$(make_queue)
+  STUB_QUEUE_FINAL=""
+  STUB_TARGET_METADATA=$TARGET_METADATA
+  STUB_TARGET_METADATA_FINAL=""
+  STUB_SOURCE_METADATA=$SOURCE_METADATA
+  STUB_SOURCE_METADATA_FINAL=""
+  STUB_EFFECTIVE_RULES=$EFFECTIVE_RULES
+  STUB_EFFECTIVE_RULES_FINAL=""
+  STUB_LABELS='[]'
+  STUB_COMMENTS='[]'
+  STUB_COMMENTS_PAGE_TWO=""
+  STUB_CHANGED_FILES='[]'
+  STUB_CHANGED_FILES_PAGE_TWO=""
+  STUB_CHANGED_FILES_RAW=""
+  STUB_PR=$PR_JSON
+  STUB_PR_FINAL=""
+  STUB_GROUP_REF=$GROUP_REF
+  STUB_GROUP_REF_FINAL=""
+  STUB_TIMELINE=$DIRECT_TIMELINE_RAW
+  STUB_TIMELINE_FINAL=""
+  STUB_AUTO_REQUEST=$AUTO_REQUEST_RAW
+  STUB_AUTO_REQUEST_FINAL=""
+  STUB_GIT_HEAD=$BASE_SHA
+  STUB_GIT_VERIFY_OUTPUT=$HEAD_SHA
+  STUB_GIT_VERIFY_RC=0
+  STUB_GIT_DIFF_RC=0
+  STUB_LOGIN=$AUTHOR
+  STUB_BODY_RC=0
+  STUB_ACCOUNTING_RC=0
+  STUB_THREADS_RC=0
+  STUB_CODERABBIT_RC=0
+  STUB_CODEX_RC=0
+  STUB_CLEARANCE_RC=0
+  STUB_INDEPENDENCE_RC=0
+  STUB_BODY_FINAL_RC=0
+  STUB_ACCOUNTING_FINAL_RC=0
+  STUB_THREADS_FINAL_RC=0
+  STUB_CODERABBIT_FINAL_RC=0
+  STUB_CODEX_FINAL_RC=0
+  STUB_CLEARANCE_FINAL_RC=0
+  STUB_INDEPENDENCE_FINAL_RC=0
+  export STUB_QUEUE STUB_QUEUE_FINAL STUB_TARGET_METADATA
+  export STUB_TARGET_METADATA_FINAL STUB_SOURCE_METADATA
+  export STUB_SOURCE_METADATA_FINAL STUB_EFFECTIVE_RULES
+  export STUB_EFFECTIVE_RULES_FINAL STUB_LABELS STUB_COMMENTS
+  export STUB_COMMENTS_PAGE_TWO STUB_CHANGED_FILES
+  export STUB_CHANGED_FILES_PAGE_TWO STUB_CHANGED_FILES_RAW
+  export STUB_PR STUB_PR_FINAL STUB_GROUP_REF
+  export STUB_GROUP_REF_FINAL STUB_TIMELINE STUB_TIMELINE_FINAL
+  export STUB_AUTO_REQUEST STUB_AUTO_REQUEST_FINAL
+  export STUB_GIT_HEAD STUB_GIT_VERIFY_OUTPUT STUB_GIT_VERIFY_RC
+  export STUB_GIT_DIFF_RC STUB_LOGIN STUB_BODY_RC STUB_ACCOUNTING_RC
+  export STUB_THREADS_RC STUB_CODERABBIT_RC STUB_CODEX_RC
+  export STUB_CLEARANCE_RC STUB_INDEPENDENCE_RC
+  export STUB_BODY_FINAL_RC STUB_ACCOUNTING_FINAL_RC STUB_THREADS_FINAL_RC
+  export STUB_CODERABBIT_FINAL_RC STUB_CODEX_FINAL_RC
+  export STUB_CLEARANCE_FINAL_RC STUB_INDEPENDENCE_FINAL_RC
+  : > "$TMP/gh.log"
+  : > "$TMP/git.log"
+  : > "$TMP/gates.log"
+  : > "$TMP/writes.log"
+  : > "$TMP/events.log"
+  echo 0 > "$TMP/queue-count"
+  echo 0 > "$TMP/target-repo-count"
+  echo 0 > "$TMP/source-repo-count"
+  echo 0 > "$TMP/effective-rules-count"
+  echo 0 > "$TMP/timeline-count"
+  echo 0 > "$TMP/auto-request-count"
+  echo 0 > "$TMP/pr-count"
+  echo 0 > "$TMP/ref-count"
+  for gate in validate-pr-body.sh review-feedback-accounting.sh \
+    resolve-pr-threads.sh coderabbit-severity-gate.sh codex-p1-gate.sh \
+    merge-clearance-gate.sh approval-independence-check.sh; do
+    echo 0 > "$TMP/gate-$gate-count"
+  done
+}
+
+run_bridge() {
+  set +e
+  PATH="$TMP/integration-bin:$PATH" STUB_DIR="$TMP" GH_TOKEN=test-token \
+    MERGEPATH_REPO_ROOT="$FIXTURE_ROOT" \
+    bash "$FIXTURE_ROOT/scripts/workflow/merge-group-required-checks.sh" \
+      --repo "$REPO" --head-sha "$GROUP_SHA" \
+      --head-ref refs/heads/gh-readonly-queue/main/pr-7-test \
+      --base-sha "$BASE_SHA" --base-ref refs/heads/main \
+      --default-branch main \
+      --workflow-repository "$WORKFLOW_REPOSITORY" \
+      --workflow-file-path "$WORKFLOW_FILE_PATH" \
+      --workflow-ref "$WORKFLOW_RUNTIME_REF" \
+      --workflow-sha "$WORKFLOW_SHA" > "$TMP/bridge.out" 2>&1
+  BRIDGE_RC=$?
+  set -e
+}
+
+expect_bridge() {
+  local name="$1" expected="$2" needle="${3:-}"
+  run_bridge
+  if [ "$BRIDGE_RC" -ne "$expected" ]; then
+    fail "$name (expected rc $expected, got $BRIDGE_RC: $(cat "$TMP/bridge.out"))"
+  elif [ -n "$needle" ] && ! grep -qF "$needle" "$TMP/bridge.out"; then
+    fail "$name (missing '$needle': $(cat "$TMP/bridge.out"))"
+  else
+    pass "$name"
+  fi
+}
+
+run_admission() {
+  set +e
+  PATH="$TMP/integration-bin:$PATH" STUB_DIR="$TMP" GH_TOKEN=test-token \
+    MERGEPATH_REPO_ROOT="$FIXTURE_ROOT" \
+    bash "$FIXTURE_ROOT/scripts/workflow/merge-queue-required-admission.sh" \
+      --repo "$REPO" --pr 7 --head-sha "$HEAD_SHA" --head-repo "$REPO" \
+      --base-sha "$BASE_SHA" --base-ref main \
+      --default-branch main \
+      --workflow-repository "$WORKFLOW_REPOSITORY" \
+      --workflow-file-path "$WORKFLOW_FILE_PATH" \
+      --workflow-ref "$WORKFLOW_RUNTIME_REF" \
+      --workflow-sha "$WORKFLOW_SHA" > "$TMP/admission.out" 2>&1
+  ADMISSION_RC=$?
+  set -e
+}
+
+expect_admission() {
+  local name="$1" expected="$2" needle="${3:-}"
+  run_admission
+  if [ "$ADMISSION_RC" -ne "$expected" ]; then
+    fail "$name (expected rc $expected, got $ADMISSION_RC: $(cat "$TMP/admission.out"))"
+  elif [ -n "$needle" ] && ! grep -qF "$needle" "$TMP/admission.out"; then
+    fail "$name (missing '$needle': $(cat "$TMP/admission.out"))"
+  else
+    pass "$name"
+  fi
+}
+
+reset_fixtures
+expect_admission "PR admission accepts the exact active queue and required workflows" 0 \
+  "pinned queue rules govern"
+if [ "$(cat "$TMP/pr-count")" -eq 3 ] \
+    && grep -qxF $'gh\tapi\t--paginate\trepos/owner/repo/pulls/7/files?per_page=100' \
+      "$TMP/gh.log" \
+    && grep -qF \
+      $'\trev-parse\t--verify\t'"$HEAD_SHA"'^{commit}' "$TMP/git.log" \
+    && grep -qF \
+      $'\tdiff\t--quiet\t--no-ext-diff\t'"$BASE_SHA"$'\t'"$HEAD_SHA"$'\t--\t.github/workflows' \
+      "$TMP/git.log" \
+    && [ "$(cat "$TMP/target-repo-count")" -eq 1 ] \
+    && [ "$(cat "$TMP/source-repo-count")" -eq 1 ] \
+    && [ "$(cat "$TMP/effective-rules-count")" -eq 1 ] \
+    && [ "$(cat "$TMP/queue-count")" -eq 0 ]; then
+  pass "PR admission pins PR rereads around paginated changed-file evidence"
+else
+  fail "PR admission crossed the event boundary: $(tr '\n' ' ' < "$TMP/events.log")"
+fi
+
+reset_fixtures
+STUB_GIT_DIFF_RC=1
+export STUB_GIT_DIFF_RC
+expect_admission "immutable diff rejects a REST-safe workflow-change ABA" 1 \
+  "candidate changes a target workflow"
+
+reset_fixtures
+STUB_GIT_VERIFY_RC=128
+export STUB_GIT_VERIFY_RC
+expect_admission "PR admission fails closed when the event head is unavailable" 2 \
+  "event head commit is unavailable"
+
+reset_fixtures
+STUB_GIT_VERIFY_OUTPUT=$OTHER_HEAD
+export STUB_GIT_VERIFY_OUTPUT
+expect_admission "PR admission rejects a head that resolves to another commit" 1 \
+  "event head does not resolve to its exact commit"
+
+reset_fixtures
+STUB_GIT_DIFF_RC=2
+export STUB_GIT_DIFF_RC
+expect_admission "PR admission fails closed when immutable tree comparison errors" 2 \
+  "could not compare immutable base and head workflow trees"
+
+reset_fixtures
+STUB_PR=$(printf '%s' "$STUB_PR" | jq -c '.changed_files=1')
+STUB_CHANGED_FILES=$(jq -cn '[{
+  filename:".github/workflows/replaced.yml",status:"modified"}]')
+export STUB_PR STUB_CHANGED_FILES
+expect_admission "PR admission rejects a current workflow filename" 1
+
+reset_fixtures
+STUB_PR=$(printf '%s' "$STUB_PR" | jq -c '.changed_files=1')
+STUB_CHANGED_FILES=$(jq -cn '[{
+  filename:"docs/moved.yml",
+  previous_filename:".github/workflows/removed.yml",status:"renamed"}]')
+export STUB_PR STUB_CHANGED_FILES
+expect_admission "PR admission rejects a workflow renamed out of the protected path" 1
+
+SAFE_CHANGED_FILES_PAGE_ONE=$(jq -cn '[range(0;100) | {
+  filename:("docs/safe-\(.).md"),status:"modified"}]')
+reset_fixtures
+STUB_PR=$(printf '%s' "$STUB_PR" | jq -c '.changed_files=101')
+STUB_CHANGED_FILES=$SAFE_CHANGED_FILES_PAGE_ONE
+STUB_CHANGED_FILES_PAGE_TWO=$(jq -cn '[{
+  filename:".github/workflows/page-two.yml",status:"added"}]')
+export STUB_PR STUB_CHANGED_FILES STUB_CHANGED_FILES_PAGE_TWO
+expect_admission "PR admission rejects a workflow change found only on page two" 1
+
+reset_fixtures
+STUB_PR=$(printf '%s' "$STUB_PR" | jq -c '.changed_files=101')
+STUB_CHANGED_FILES=$SAFE_CHANGED_FILES_PAGE_ONE
+export STUB_PR STUB_CHANGED_FILES
+expect_admission "PR admission rejects an incomplete over-100 changed-file read" 1
+
+reset_fixtures
+STUB_PR=$(printf '%s' "$STUB_PR" | jq -c '.changed_files=101')
+STUB_CHANGED_FILES_RAW=$(printf '%s\n%s' "$SAFE_CHANGED_FILES_PAGE_ONE" \
+  '{"message":"permission-filtered page"}')
+export STUB_PR STUB_CHANGED_FILES_RAW
+expect_admission "PR admission rejects malformed changed-file pagination" 2
+
+reset_fixtures
+STUB_PR_FINAL=$(printf '%s' "$STUB_PR" | jq -c \
+  --arg sha "$OTHER_HEAD" '.head.sha=$sha')
+export STUB_PR_FINAL
+expect_admission "PR admission rejects head drift across its changed-file read" 1
+
+reset_fixtures
+STUB_PR_FINAL=$(printf '%s' "$STUB_PR" | jq -c \
+  --arg sha "$OTHER_HEAD" '.base.sha=$sha')
+export STUB_PR_FINAL
+expect_admission "PR admission rejects base drift across its changed-file read" 1
+
+reset_fixtures
+STUB_PR_FINAL=$(printf '%s' "$STUB_PR" | jq -c \
+  '.head.repo.full_name="fork/repo"')
+export STUB_PR_FINAL
+expect_admission "PR admission rejects head-repository drift across its changed-file read" 1
+
+reset_fixtures
+STUB_PR_FINAL=$(printf '%s' "$STUB_PR" | jq -c \
+  '.base.repo.full_name="owner/replaced-target"')
+export STUB_PR_FINAL
+expect_admission "PR admission rejects base-repository drift across its changed-file read" 1
+
+reset_fixtures
+STUB_EFFECTIVE_RULES=$MISSING_QUEUE_RULE
+export STUB_EFFECTIVE_RULES
+expect_admission "PR admission fails closed when the active queue rule is absent" 1 \
+  "active rules do not require"
+
+reset_fixtures
+STUB_SOURCE_METADATA=$(printf '%s' "$STUB_SOURCE_METADATA" | jq -c '.fork=true')
+export STUB_SOURCE_METADATA
+expect_admission "PR admission fails closed when policy-source metadata is unsafe" 1 \
+  "runtime workflow identity"
+
+reset_fixtures
+expect_bridge "baseline singleton direct queue entry clears the bridge" 0 \
+  "authorized by direct-queue"
+all_predicates_twice=1
+for gate in validate-pr-body.sh review-feedback-accounting.sh \
+  resolve-pr-threads.sh coderabbit-severity-gate.sh codex-p1-gate.sh \
+  merge-clearance-gate.sh approval-independence-check.sh; do
+  [ "$(cat "$TMP/gate-$gate-count")" -eq 2 ] || all_predicates_twice=0
+done
+last_gate_line=$(grep -nF 'gate-approval-independence-check.sh-2' \
+  "$TMP/events.log" | tail -1 | cut -d: -f1 || true)
+final_queue_line=$(grep -nE '^queue-[0-9]+$' "$TMP/events.log" \
+  | tail -1 | cut -d: -f1 || true)
+final_source_line=$(grep -nE '^workflow-source-[0-9]+$' "$TMP/events.log" \
+  | tail -1 | cut -d: -f1 || true)
+final_rules_line=$(grep -nE '^effective-rules-[0-9]+$' "$TMP/events.log" \
+  | tail -1 | cut -d: -f1 || true)
+if [ "$all_predicates_twice" -eq 1 ] && [ -n "$last_gate_line" ] \
+  && [ -n "$final_queue_line" ] && [ -n "$final_source_line" ] \
+  && [ -n "$final_rules_line" ] \
+  && [ "$last_gate_line" -lt "$final_queue_line" ] \
+  && [ "$last_gate_line" -lt "$final_source_line" ] \
+  && [ "$last_gate_line" -lt "$final_rules_line" ] \
+  && [ "$(cat "$TMP/source-repo-count")" -eq 3 ] \
+  && [ "$(cat "$TMP/effective-rules-count")" -eq 3 ]; then
+  pass "bridge reruns predicates before final queue, source, and effective-rule rereads"
+else
+  fail "bridge did not finish with source/effective-rule binding rereads: $(tr '\n' ' ' < "$TMP/events.log")"
+fi
+
+reset_fixtures
+STUB_QUEUE=$(printf '%s' "$STUB_QUEUE" | jq -c \
+  '.data.repository.mergeQueue.entries.nodes[0].enqueuer.login="mallory"')
+export STUB_QUEUE
+expect_bridge "bridge rejects a foreign enqueuer" 1 "exactly one standalone PR"
+
+reset_fixtures
+STUB_QUEUE=$(printf '%s' "$STUB_QUEUE" | jq -c \
+  '.data.repository.owner.__typename="User"')
+export STUB_QUEUE
+expect_bridge "bridge rejects a personal-account repository" 1 \
+  "organization-owned"
+
+reset_fixtures
+STUB_QUEUE=$(printf '%s' "$STUB_QUEUE" | jq -c '
+  .data.repository.mergeQueue.entries.nodes += [
+    (.data.repository.mergeQueue.entries.nodes[0] |
+      .id="ENTRY2" | .pullRequest.id="PR2" | .pullRequest.number=8)] |
+  .data.repository.mergeQueue.entries.totalCount=2')
+export STUB_QUEUE
+expect_bridge "bridge rejects a second total queue entry" 1 \
+  "exactly one standalone PR"
+
+reset_fixtures
+STUB_QUEUE=$(printf '%s' "$STUB_QUEUE" | jq -c \
+  '.data.repository.mergeQueue.entries.nodes[0].pullRequest.stack={id:"STACK"}')
+export STUB_QUEUE
+expect_bridge "bridge rejects a stacked PR" 1 "standalone PR"
+
+reset_fixtures
+STUB_QUEUE=$(printf '%s' "$STUB_QUEUE" | jq -c \
+  '.data.repository.mergeQueue.entries.nodes[0].jump=true')
+export STUB_QUEUE
+expect_bridge "bridge rejects a jump queue entry" 1 "standalone PR"
+
+reset_fixtures
+STUB_PR=$(printf '%s' "$STUB_PR" | jq -c \
+  '.head.repo.full_name="fork/repo"')
+export STUB_PR
+expect_bridge "bridge rejects a forked PR" 1 "PR identity"
+
+reset_fixtures
+STUB_SOURCE_METADATA=$(printf '%s' "$STUB_SOURCE_METADATA" | jq -c \
+  '.id=223')
+export STUB_SOURCE_METADATA
+expect_bridge "bridge rejects source-repository identity drift" 1 \
+  "runtime workflow identity"
+
+reset_fixtures
+STUB_GROUP_REF=$(printf '%s' "$STUB_GROUP_REF" | jq -c \
+  --arg sha "$OTHER_HEAD" '.object.sha=$sha')
+export STUB_GROUP_REF
+expect_bridge "bridge rejects a mismatched live merge-group ref" 1 \
+  "does not match the event head"
+
+reset_fixtures
+STUB_QUEUE_FINAL=$(printf '%s' "$STUB_QUEUE" | jq -c \
+  '.data.repository.mergeQueue.entries.nodes[0].id="ENTRY-REPLACED"')
+export STUB_QUEUE_FINAL
+expect_bridge "bridge rejects final queue-entry drift" 1 \
+  "changed during evaluation"
+
+reset_fixtures
+STUB_QUEUE_FINAL=$(printf '%s' "$STUB_QUEUE" | jq -c \
+  '.data.repository.mergeQueue.entries.nodes[0].state="MERGEABLE"')
+export STUB_QUEUE_FINAL
+expect_bridge "bridge rejects final queue-entry state drift" 1 \
+  "changed during evaluation"
+
+reset_fixtures
+STUB_SOURCE_METADATA_FINAL=$(printf '%s' "$STUB_SOURCE_METADATA" | jq -c \
+  '.archived=true')
+export STUB_SOURCE_METADATA_FINAL
+expect_bridge "bridge rejects required-workflow source drift on a runtime reread" 1 \
+  "source identity became unsafe"
+
+reset_fixtures
+STUB_EFFECTIVE_RULES_FINAL=$(printf '%s' "$STUB_EFFECTIVE_RULES" | jq -c \
+  '[.[] | select(.type != "merge_queue")]')
+export STUB_EFFECTIVE_RULES_FINAL
+expect_bridge "bridge rejects effective-rule drift on a runtime reread" 1 \
+  "effective queue/required-workflow rules became unsafe"
+
+reset_fixtures
+STUB_GROUP_REF_FINAL=$(printf '%s' "$STUB_GROUP_REF" | jq -c \
+  --arg sha "$OTHER_HEAD" '.object.sha=$sha')
+export STUB_GROUP_REF_FINAL
+expect_bridge "bridge rejects final merge-group ref drift" 1 \
+  "changed during evaluation"
+
+reset_fixtures
+STUB_ACCOUNTING_RC=1
+export STUB_ACCOUNTING_RC
+expect_bridge "bridge fails closed when a representative PR gate fails" 1 \
+  "complete feedback accounting did not clear"
+
+reset_fixtures
+STUB_BODY_FINAL_RC=1
+export STUB_BODY_FINAL_RC
+expect_bridge "bridge fails when the PR-body predicate changes on its final rerun" 1 \
+  "PR body no longer satisfies Self-Review Required"
+
+reset_fixtures
+STUB_ACCOUNTING_FINAL_RC=1
+export STUB_ACCOUNTING_FINAL_RC
+expect_bridge "bridge fails when a predicate changes during the final rerun" 1 \
+  "complete feedback accounting did not clear"
+
+legacy_comment() {
+  local id="$1" author="$2" payload="$3" encoded
+  encoded=$(printf '%s' "$payload" | jq -Rr @base64) || return 1
+  jq -cn --argjson id "$id" --arg author "$author" --arg encoded "$encoded" '{
+    id:$id,html_url:("https://example.test/" + ($id | tostring)),
+    body:("<!-- mergepath-armed-base-freshness:v1 " + $encoded + " -->"),
+    user:{login:$author}}
+  '
+}
+
+LEGACY_INTENT=$(jq -cn --arg repo "$REPO" --argjson pr "$PR" \
+  --arg head "$HEAD_SHA" '{schema:"mergepath-armed-base-freshness/v1",
+  kind:"intent",repository:$repo,pr:$pr,original_head:$head,base_ref:"main"}')
+reset_fixtures
+STUB_COMMENTS=$(jq -cn --argjson comment \
+  "$(legacy_comment 77 "$AUTHOR" "$LEGACY_INTENT")" '[$comment]')
+export STUB_COMMENTS
+expect_bridge "bridge refuses a valid same-head legacy-controller intent" 1 \
+  "legacy controller intent exists"
+
+reset_fixtures
+LEGACY_OTHER_HEAD=$(printf '%s' "$LEGACY_INTENT" | jq -c \
+  --arg head "$OTHER_HEAD" '.original_head=$head')
+STUB_COMMENTS=$(jq -cn --argjson comment \
+  "$(legacy_comment 78 "$AUTHOR" "$LEGACY_OTHER_HEAD")" '[$comment]')
+export STUB_COMMENTS
+expect_bridge "bridge ignores a valid legacy intent for a different head" 0 \
+  "authorized by direct-queue"
+
+reset_fixtures
+STUB_COMMENTS=$(jq -cn --arg author "$AUTHOR" '[{
+  id:79,body:"<!-- mergepath-armed-base-freshness:v1 not-base64 -->",
+  user:{login:$author}}]')
+export STUB_COMMENTS
+expect_bridge "bridge ignores a malformed legacy intent envelope" 0 \
+  "authorized by direct-queue"
+
+reset_fixtures
+STUB_COMMENTS=$(jq -cn --argjson comment \
+  "$(legacy_comment 80 mallory "$LEGACY_INTENT")" '[$comment]')
+export STUB_COMMENTS
+expect_bridge "bridge ignores a legacy intent from a foreign commenter" 0 \
+  "authorized by direct-queue"
+
+reset_fixtures
+LEGACY_FOREIGN_REPO=$(printf '%s' "$LEGACY_INTENT" | jq -c \
+  '.repository="another/repo"')
+LEGACY_FOREIGN_PR=$(printf '%s' "$LEGACY_INTENT" | jq -c '.pr=8')
+STUB_COMMENTS=$(jq -cn \
+  --argjson repo_comment \
+    "$(legacy_comment 81 "$AUTHOR" "$LEGACY_FOREIGN_REPO")" \
+  --argjson pr_comment \
+    "$(legacy_comment 82 "$AUTHOR" "$LEGACY_FOREIGN_PR")" \
+  '[$repo_comment,$pr_comment]')
+export STUB_COMMENTS
+expect_bridge "bridge ignores legacy intents for another repository or PR" 0 \
+  "authorized by direct-queue"
+
+# Recorder regressions: disabled/out-of-scope events perform no write, and an
+# exact marker found only on page two makes retries idempotent.
+run_recorder() {
+  set +e
+  PATH="$TMP/integration-bin:$PATH" STUB_DIR="$TMP" GH_TOKEN=test-token \
+    MERGEPATH_REPO_ROOT="$FIXTURE_ROOT" \
+    bash "$FIXTURE_ROOT/scripts/workflow/record-merge-queue-authorization.sh" \
+      --repo "$REPO" --pr 7 --head-sha "$HEAD_SHA" --head-repo "$REPO" \
+      --base-sha "$BASE_SHA" --base-ref main --enabled-by "$AUTHOR" \
+      --pr-author "$AUTHOR" --default-branch main \
+      > "$TMP/recorder.out" 2>&1
+  RECORDER_RC=$?
+  set -e
+}
+
+reset_fixtures
+cat > "$FIXTURE_ROOT/.github/review-policy.yml" <<EOF
+author_identity: $AUTHOR
+EOF
+NO_PRIVILEGE_BIN="$TMP/no-privilege-bin"
+mkdir -p "$NO_PRIVILEGE_BIN"
+for tool in bash jq awk grep; do
+  ln -sf "$(command -v "$tool")" "$NO_PRIVILEGE_BIN/$tool"
+done
+ln -sf "$TMP/integration-bin/git" "$NO_PRIVILEGE_BIN/git"
+mv "$FIXTURE_ROOT/scripts/gh-as-author.sh" \
+  "$FIXTURE_ROOT/scripts/gh-as-author.sh.unavailable"
+set +e
+/usr/bin/env -u GH_TOKEN -u OP_PREFLIGHT_AUTHOR_PAT \
+  PATH="$NO_PRIVILEGE_BIN" STUB_GIT_HEAD="$BASE_SHA" \
+  MERGEPATH_REPO_ROOT="$FIXTURE_ROOT" \
+  bash "$FIXTURE_ROOT/scripts/workflow/record-merge-queue-authorization.sh" \
+    --repo "$REPO" --pr 7 --head-sha "$HEAD_SHA" --head-repo "$REPO" \
+    --base-sha "$BASE_SHA" --base-ref main --enabled-by "$AUTHOR" \
+    --pr-author "$AUTHOR" --default-branch main \
+    > "$TMP/recorder-no-privilege.out" 2>&1
+NO_PRIVILEGE_RC=$?
+set -e
+mv "$FIXTURE_ROOT/scripts/gh-as-author.sh.unavailable" \
+  "$FIXTURE_ROOT/scripts/gh-as-author.sh"
+if [ "$NO_PRIVILEGE_RC" -eq 0 ] \
+    && grep -qF "outside the trusted rollout scope" \
+      "$TMP/recorder-no-privilege.out" \
+    && [ ! -s "$TMP/gh.log" ] && [ ! -s "$TMP/writes.log" ]; then
+  pass "missing rollout keys skip before requiring gh, author token, or write helper"
+else
+  fail "disabled consumer crossed the privileged recorder boundary: $(cat "$TMP/recorder-no-privilege.out")"
+fi
+
+reset_fixtures
+cat > "$FIXTURE_ROOT/.github/review-policy.yml" <<EOF
+author_identity: $AUTHOR
+merge_queue_rollout_mode: disabled
+merge_queue_canary_pr: 0
+merge_queue_canary_head: ""
+merge_queue_promotion_pr: 0
+merge_queue_enabled_at: ""
+EOF
+run_recorder
+if [ "$RECORDER_RC" -eq 0 ] && [ ! -s "$TMP/writes.log" ] \
+  && grep -qF "outside the trusted rollout scope" "$TMP/recorder.out"; then
+  pass "recorder performs no write outside rollout scope"
+else
+  fail "recorder wrote or failed outside scope: $(cat "$TMP/recorder.out")"
+fi
+
+reset_fixtures
+STUB_PR=$(printf '%s' "$PR_JSON" | jq -c --arg author "$AUTHOR" \
+  '.auto_merge={enabled_by:{login:$author},merge_method:"squash",
+    commit_title:null,commit_message:null}')
+STUB_TIMELINE=$AUTO_TIMELINE_RAW
+payload=$(jq -cnS --arg schema "$MERGEPATH_MERGE_QUEUE_AUTH_SCHEMA" \
+  --arg repo "$REPO" --argjson pr "$PR" --arg head "$HEAD_SHA" \
+  --arg base "$BASE_SHA" --arg author "$AUTHOR" --arg at "$ARMED_AT" '{
+    schema:$schema,kind:"auto-merge-authorization",repository:$repo,pr:$pr,
+    head:$head,base_ref:"main",authorized_base:$base,enabled_by:$author,
+    source_event_id:"ARM-EVENT",source_event_created_at:$at,
+    merge_method:"SQUASH",
+    created_at:"2026-01-02T00:01:00Z"
+  }')
+encoded=$(printf '%s' "$payload" | jq -Rr @base64)
+page_two_comment=$(jq -cn --arg body \
+  "<!-- mergepath-merge-queue-authorization:v1 $encoded -->" \
+  --arg author "$AUTHOR" '[{id:55,html_url:"https://example.test/55",
+  created_at:"2026-01-02T00:01:00Z",body:$body,user:{login:$author}}]')
+STUB_COMMENTS='[]'
+STUB_COMMENTS_PAGE_TWO=$page_two_comment
+export STUB_PR STUB_TIMELINE STUB_AUTO_REQUEST STUB_COMMENTS \
+  STUB_COMMENTS_PAGE_TWO
+run_recorder
+if [ "$RECORDER_RC" -eq 0 ] && [ ! -s "$TMP/writes.log" ] \
+  && grep -qF "already recorded" "$TMP/recorder.out" \
+  && grep -F $'gh\tapi\t--paginate\trepos/owner/repo/issues/7/comments?per_page=100' \
+    "$TMP/gh.log" >/dev/null; then
+  pass "recorder finds a page-two marker and remains idempotent"
+else
+  fail "recorder did not honor page-two idempotency: $(cat "$TMP/recorder.out")"
+fi
+
+echo
+echo "merge-group-required-checks tests: $PASS passed, $FAIL failed"
+if [ "$FAIL" -ne 0 ]; then
+  exit 1
+fi
+
+bash -n "$SUBJECT" "$ADMISSION" "$RECORDER" "$MATERIALIZER" "$0"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck --severity=warning \
+    "$SUBJECT" "$ADMISSION" "$RECORDER" "$MATERIALIZER" "$0"
+fi
+
+echo "check_merge_group_required_checks: PASS"
