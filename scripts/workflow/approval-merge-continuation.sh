@@ -122,9 +122,8 @@ policy_snapshot_signature() {
 }
 
 retract_snapshot_arm() {
-  local snapshot="$1" reason="$2" target_url target_head target_base_ref
-  local target_base_sha target_author readback readback_head readback_base_ref
-  local readback_base_sha readback_author
+  local snapshot="$1" reason="$2" target_author queue_policy_rc
+  local queue_policy_token
   valid_pr_shape "$snapshot" || {
     echo "approval continuation: $reason snapshot is malformed" >&2
     return 1
@@ -132,10 +131,6 @@ retract_snapshot_arm() {
   if jq -e '.autoMergeRequest == null' >/dev/null 2>&1 <<<"$snapshot"; then
     return 0
   fi
-  target_url=$(jq -r '.url' <<<"$snapshot")
-  target_head=$(jq -r '.headRefOid' <<<"$snapshot")
-  target_base_ref=$(jq -r '.baseRefName' <<<"$snapshot")
-  target_base_sha=$(jq -r '.baseRefOid' <<<"$snapshot")
   target_author=$(jq -r '.author.login' <<<"$snapshot")
   # The dedicated Dependabot workflow owns its durable arm. Keep this exact
   # native-login boundary at the mutation site as well as at normal entry:
@@ -145,28 +140,29 @@ retract_snapshot_arm() {
     echo "approval continuation: $reason snapshot belongs to Dependabot's dedicated auto-merge lane; leaving its durable request unchanged"
     return 0
   fi
-  if ! gh pr merge "$target_url" --repo "$REPO" --disable-auto; then # NO_BARE_GH_WRITE_EXEMPT: disable-only cleanup is intentionally monotone across head drift; tuple readback below fails closed
-    echo "approval continuation: could not disable $reason auto-merge request" >&2
-    return 1
+  # #1058: GitHub exposes no compare-and-swap precondition for disabling an
+  # auto-merge request. Any read-then-disable sequence can revoke a newer owner
+  # action, even when the head and base return to the same tuple. Preserve only
+  # an arm proven inside the active queue boundary; every other armed state is
+  # left unchanged and blocks continuation for explicit human/admin handling.
+  if [ -x "$ROOT/scripts/workflow/merge-queue-arm-policy.sh" ]; then
+    queue_policy_token=${MERGEPATH_QUEUE_POLICY_TOKEN:-${GH_TOKEN:-}}
+    set +e
+    GH_TOKEN="$queue_policy_token" \
+      "$ROOT/scripts/workflow/merge-queue-arm-policy.sh" \
+        "$PR_NUMBER" "$REPO"
+    queue_policy_rc=$?
+    set -e
+    case "$queue_policy_rc" in
+      0)
+        echo "approval continuation: $reason arm is protected by the #1058 merge-queue boundary; leaving it intact"
+        return 0
+        ;;
+      *) ;;
+    esac
   fi
-  readback=$(read_pr) || {
-    echo "approval continuation: could not verify $reason auto-merge retraction" >&2
-    return 1
-  }
-  valid_pr_shape "$readback" || {
-    echo "approval continuation: $reason retraction readback is malformed" >&2
-    return 1
-  }
-  readback_head=$(jq -r '.headRefOid' <<<"$readback")
-  readback_base_ref=$(jq -r '.baseRefName' <<<"$readback")
-  readback_base_sha=$(jq -r '.baseRefOid' <<<"$readback")
-  readback_author=$(jq -r '.author.login' <<<"$readback")
-  [ "$readback_head" = "$target_head" ] || return 1
-  [ "$readback_base_ref" = "$target_base_ref" ] || return 1
-  [ "$readback_base_sha" = "$target_base_sha" ] || return 1
-  [ "$readback_author" = "$target_author" ] || return 1
-  jq -e '.autoMergeRequest == null' >/dev/null 2>&1 <<<"$readback" || return 1
-  echo "approval continuation: $reason auto-merge retraction verified"
+  echo "approval continuation: refusing to mutate $reason arm because native disable has no exact-action precondition" >&2
+  return 1
 }
 
 retract_latest_arm() {

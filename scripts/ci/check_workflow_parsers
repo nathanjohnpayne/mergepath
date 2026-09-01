@@ -828,24 +828,26 @@ if grep -Fq 'if: ${{ always() }}' <<<"$shared_author_retraction_block" \
   && grep -Fq 'id: retract_shared_author' <<<"$shared_author_retraction_block" \
   && grep -Fq 'SHARED_AUTHOR_DISARM_REQUIRED_V1' <<<"$shared_author_retraction_block" \
   && grep -Fq 'GH_TOKEN: ${{ github.token }}' <<<"$shared_author_retraction_block" \
+  && grep -Fq 'QUEUE_POLICY_TOKEN: ${{ secrets.MERGE_QUEUE_POLICY_TOKEN }}' <<<"$shared_author_retraction_block" \
   && grep -Fq 'AUTHOR_IDENTITY: ${{ needs.triage.outputs.author_identity }}' <<<"$shared_author_retraction_block" \
-  && ! grep -Fq 'AUTHOR_MERGE_TOKEN' <<<"$shared_author_retraction_block" \
+  && grep -Fq 'scripts/workflow/merge-queue-arm-policy.sh "$PR_NUMBER" "$REPO"' <<<"$shared_author_retraction_block" \
   && grep -Fq -- '--json author,autoMergeRequest,url' <<<"$shared_author_retraction_block" \
-  && grep -Fq -- '--disable-auto' <<<"$shared_author_retraction_block" \
+  && ! grep -Fq -- '--disable-auto' <<<"$shared_author_retraction_block" \
+  && ! grep -Eq 'gh[[:space:]]+pr[[:space:]]+merge' <<<"$shared_author_retraction_block" \
   && ! grep -Eq -- '--(auto|merge|rebase|squash)([[:space:]]|$)' <<<"$shared_author_retraction_block" \
-  && grep -Fq 'Durable auto-merge retraction did not persist.' <<<"$shared_author_retraction_block" \
+  && grep -Fq 'Refusing to mutate a durable arm because native disable has no exact-action precondition.' <<<"$shared_author_retraction_block" \
   && grep -Fq 'auto_arm_allowed=false' <<<"$shared_author_retraction_block" \
   && grep -Fq 'auto_arm_allowed=true' <<<"$shared_author_retraction_block" \
-  && grep -Fq 'retracting the existing unclassified auto-merge request fail closed' <<<"$shared_author_retraction_block" \
+  && grep -Fq 'blocking on the existing unclassified auto-merge request fail closed' <<<"$shared_author_retraction_block" \
   && ! grep -Fq 'approval-merge-continuation.sh' <<<"$shared_author_retraction_block" \
   && [ -n "$retraction_no_arm_line" ] \
   && [ -n "$retraction_identity_line" ] \
   && [ "$retraction_no_arm_line" -lt "$retraction_identity_line" ]; then
   pass=$((pass + 1))
-  echo "  PASS: approval invalidation uses an atomic workflow-token retraction that is optional-token and first-rollout safe (#1094)"
+  echo "  PASS: approval invalidation classifies arms read-only and fails closed without native merge/disable writes (#1058/#1094)"
 else
   fail=$((fail + 1))
-  echo "  FAIL: block-self-approval must read arm state first, avoid AUTHOR_MERGE_TOKEN/helper skew, and only disable + verify shared-author auto-merge (#1094)" >&2
+  echo "  FAIL: block-self-approval must read arm state, accept only queue proof, and never issue a native merge/disable mutation (#1058/#1094)" >&2
 fi
 
 if grep -Fq "AUTHOR_MERGE_TOKEN resolves to" "$agent_review_workflow"; then
@@ -1050,8 +1052,11 @@ if grep -Fq 'ref: ${{ github.event.repository.default_branch }}' <<<"$auto_merge
   && grep -Fq 'APPROVAL_PROTECTIVE_RETRACTION_V2' <<<"$auto_merge_job_block" \
   && grep -Fq 'AUTHOR_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}' <<<"$auto_merge_job_block" \
   && grep -Fq 'WORKFLOW_TOKEN: ${{ github.token }}' <<<"$auto_merge_job_block" \
-  && grep -Fq 'GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh' <<<"$auto_merge_job_block" \
+  && grep -Fq 'QUEUE_POLICY_TOKEN: ${{ secrets.MERGE_QUEUE_POLICY_TOKEN }}' <<<"$auto_merge_job_block" \
+  && grep -Fq 'GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_QUEUE_POLICY_TOKEN="$QUEUE_POLICY_TOKEN"' <<<"$auto_merge_job_block" \
   && grep -Fq 'MERGEPATH_PROTECTIVE_TOKEN="$WORKFLOW_TOKEN"' <<<"$auto_merge_job_block" \
+  && grep -Fq 'MERGEPATH_QUEUE_POLICY_TOKEN="$QUEUE_POLICY_TOKEN"' <<<"$auto_merge_job_block" \
+  && ! grep -Fq 'MERGEPATH_QUEUE_POLICY_TOKEN="$AUTHOR_TOKEN"' <<<"$auto_merge_job_block" \
   && grep -Fq 'if [ "$protective_rc" -eq 0 ]; then' <<<"$auto_merge_job_block" \
   && [ -n "$immediate_protect_line" ] && [ -n "$immediate_continue_line" ] \
   && [ "$immediate_protect_line" -lt "$immediate_continue_line" ] \

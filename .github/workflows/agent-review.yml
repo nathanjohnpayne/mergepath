@@ -1857,9 +1857,12 @@ jobs:
         if: ${{ always() }}
         env:
           # SHARED_AUTHOR_DISARM_REQUIRED_V1. The marker name is retained for
-          # rollout compatibility. This workflow write only disables
-          # auto-merge; it can never arm or merge the PR.
+          # rollout compatibility. The step is now read-only: GitHub offers no
+          # conditional disable, so an unproven arm blocks without mutation.
           GH_TOKEN: ${{ github.token }}
+          # Separate author-owned fine-grained PAT for organization-ruleset
+          # topology reads. Do not widen the marker/merge credential for this.
+          QUEUE_POLICY_TOKEN: ${{ secrets.MERGE_QUEUE_POLICY_TOKEN }}
           AUTHOR_IDENTITY: ${{ needs.triage.outputs.author_identity }}
           SNAPSHOT_CURRENT: ${{ steps.check.outputs.snapshot_current }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -1905,38 +1908,39 @@ jobs:
               echo "Governing author_identity is unavailable, but no auto-merge request exists; readiness continuation remains disabled."
               exit 0
             fi
-            echo "::warning::Governing author_identity is unavailable; retracting the existing unclassified auto-merge request fail closed."
+            echo "::warning::Governing author_identity is unavailable; blocking on the existing unclassified auto-merge request fail closed."
           elif [ "$native_author" != "$AUTHOR_IDENTITY" ]; then
             echo "auto_arm_allowed=true" >> "$GITHUB_OUTPUT"
             if jq -e '.autoMergeRequest == null' >/dev/null <<<"$pr_state"; then
               echo "Native non-shared PR is eligible for readiness validation and has no durable arm."
               exit 0
             fi
-            echo "::warning::Native non-shared PR has a head-only durable arm; retracting it pending the #1058 merge-group boundary."
+            echo "::warning::Native non-shared PR has a head-only durable arm; blocking pending the #1058 merge-group boundary."
           elif jq -e '.autoMergeRequest == null' >/dev/null <<<"$pr_state"; then
             echo "Shared-author PR has no auto-merge request to retract; readiness continuation remains disabled."
             exit 0
           fi
-          pr_url=$(jq -r '.url' <<<"$pr_state")
-          if ! gh pr merge "$pr_url" --repo "$REPO" --disable-auto; then # NO_BARE_GH_WRITE_EXEMPT: github.token is write-scoped and disable-only cleanup intentionally applies across head drift; tuple readback fails closed
-            echo "::error::Could not retract durable auto-merge."
-            exit 1
+          # #1058: native disable has no exact-action precondition. A stale run
+          # could therefore revoke a newer owner arm after any final read. Keep
+          # only a queue-proven arm; all other armed state remains untouched and
+          # blocks this continuation for explicit human/admin disposition.
+          if [ -x scripts/workflow/merge-queue-arm-policy.sh ]; then
+            queue_policy_token=${QUEUE_POLICY_TOKEN:-${GH_TOKEN:-}}
+            set +e
+            GH_TOKEN="$queue_policy_token" \
+              scripts/workflow/merge-queue-arm-policy.sh "$PR_NUMBER" "$REPO"
+            queue_policy_rc=$?
+            set -e
+            case "$queue_policy_rc" in
+              0)
+                echo "The live arm is governed by the #1058 merge-queue boundary; leaving it intact."
+                exit 0
+                ;;
+              *) ;;
+            esac
           fi
-          if ! readback=$(gh pr view "$PR_NUMBER" --repo "$REPO" \
-            --json author,autoMergeRequest,headRefOid); then
-            echo "::error::Could not verify durable auto-merge retraction."
-            exit 1
-          fi
-          if ! jq -e --arg author "$native_author" --arg head "$live_head" '
-            (.author.login == $author) and
-            (.headRefOid == $head) and
-            has("autoMergeRequest") and
-            .autoMergeRequest == null
-          ' >/dev/null 2>&1 <<<"$readback"; then
-            echo "::error::Durable auto-merge retraction did not persist."
-            exit 1
-          fi
-          echo "Durable or unclassified auto-merge retraction verified."
+          echo "::error::Refusing to mutate a durable arm because native disable has no exact-action precondition."
+          exit 1
 
   # ──────────────────────────────────────────────
   # Job 6: Approval readiness (legacy job id retained for consumers)
@@ -3201,7 +3205,9 @@ jobs:
           # safety path used by later workflow completions and the sweep. It
           # revalidates the live head, approval, checks, blocking labels,
           # feedback accounting, and unresolved conversations before reporting
-          # readiness. The helper leaves the PR unarmed pending #1058.
+          # readiness. The helper leaves ordinary PRs unarmed; a rollout-scoped
+          # native queue arm survives only when the full #1058 topology proves
+          # that the read-only merge-group bridge governs it.
           if [ ! -f scripts/workflow/approval-merge-continuation.sh ]; then
             echo "::notice::Approval continuation helper is not on the trusted default branch yet; skipping this first-rollout approval event."
             exit 0
@@ -3211,11 +3217,13 @@ jobs:
             exit 0
           fi
           set +e
-          GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh \
+          GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_QUEUE_POLICY_TOKEN="$QUEUE_POLICY_TOKEN" \
+            bash scripts/workflow/approval-merge-continuation.sh \
             --retract-unsafe-only "$PR_NUMBER" "$REPO"
           protective_rc=$?
           if [ "$protective_rc" -eq 0 ]; then
             GH_TOKEN="$AUTHOR_TOKEN" MERGEPATH_PROTECTIVE_TOKEN="$WORKFLOW_TOKEN" \
+              MERGEPATH_QUEUE_POLICY_TOKEN="$QUEUE_POLICY_TOKEN" \
               MERGEPATH_PROTECTIVE_RETRACTION_DONE=1 \
               bash scripts/workflow/approval-merge-continuation.sh "$PR_NUMBER" "$REPO"
             rc=$?
@@ -3233,6 +3241,7 @@ jobs:
           REPO: ${{ github.repository }}
           AUTHOR_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}
           WORKFLOW_TOKEN: ${{ github.token }}
+          QUEUE_POLICY_TOKEN: ${{ secrets.MERGE_QUEUE_POLICY_TOKEN }}
           # Routes ONLY the review-feedback-accounting.sh call inside
           # approval-merge-continuation.sh through GITHUB_TOKEN instead of the
           # author token used by normal continuation (#1101, CodeRabbit on PR

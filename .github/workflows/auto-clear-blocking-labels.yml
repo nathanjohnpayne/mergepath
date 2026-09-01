@@ -271,6 +271,8 @@ jobs:
           # not GITHUB_TOKEN, or the label write fires no re-arm.
           GH_TOKEN: ${{ secrets.CI_ACTOR_TOKEN || secrets.REVIEWER_ASSIGNMENT_TOKEN }}
           WORKFLOW_TOKEN: ${{ github.token }}
+          # Dedicated author-owned token for the organization-ruleset proof.
+          QUEUE_POLICY_TOKEN: ${{ secrets.MERGE_QUEUE_POLICY_TOKEN }}
           PR_NUMBERS: ${{ steps.pr.outputs.numbers }}
           REPO: ${{ github.repository }}
         run: |
@@ -342,7 +344,8 @@ jobs:
                   continue
                 fi
                 set +e
-                GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh \
+                GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_QUEUE_POLICY_TOKEN="$QUEUE_POLICY_TOKEN" \
+                  bash scripts/workflow/approval-merge-continuation.sh \
                   --retract-unsafe-only "$PR" "$REPO"
                 protective_rc=$?
                 set -e
@@ -457,6 +460,7 @@ jobs:
         env:
           AUTHOR_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}
           WORKFLOW_TOKEN: ${{ github.token }}
+          QUEUE_POLICY_TOKEN: ${{ secrets.MERGE_QUEUE_POLICY_TOKEN }}
           # Routes ONLY the review-feedback-accounting.sh call inside
           # approval-merge-continuation.sh through GITHUB_TOKEN instead of the
           # author token used by normal continuation (#1101, CodeRabbit on PR
@@ -486,7 +490,8 @@ jobs:
                 ;;
             esac
             set +e
-            GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh \
+            GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_QUEUE_POLICY_TOKEN="$QUEUE_POLICY_TOKEN" \
+              bash scripts/workflow/approval-merge-continuation.sh \
               --retract-unsafe-only "$PR" "$REPO"
             protective_rc=$?
             if [ "$protective_rc" -eq 0 ] && [ -z "${AUTHOR_TOKEN:-}" ]; then
@@ -494,6 +499,7 @@ jobs:
               rc=0
             elif [ "$protective_rc" -eq 0 ]; then
               GH_TOKEN="$AUTHOR_TOKEN" MERGEPATH_PROTECTIVE_TOKEN="$WORKFLOW_TOKEN" \
+                MERGEPATH_QUEUE_POLICY_TOKEN="$QUEUE_POLICY_TOKEN" \
                 MERGEPATH_PROTECTIVE_RETRACTION_DONE=1 \
                 bash scripts/workflow/approval-merge-continuation.sh "$PR" "$REPO"
               rc=$?
@@ -721,6 +727,8 @@ jobs:
           # the sweep's purpose.
           GH_TOKEN: ${{ secrets.CI_ACTOR_TOKEN || secrets.REVIEWER_ASSIGNMENT_TOKEN }}
           WORKFLOW_TOKEN: ${{ github.token }}
+          # Dedicated author-owned token for the organization-ruleset proof.
+          QUEUE_POLICY_TOKEN: ${{ secrets.MERGE_QUEUE_POLICY_TOKEN }}
           PRS: ${{ steps.find.outputs.prs }}
           REPO: ${{ github.repository }}
         run: |
@@ -775,7 +783,8 @@ jobs:
                   continue
                 fi
                 set +e
-                GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh \
+                GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_QUEUE_POLICY_TOKEN="$QUEUE_POLICY_TOKEN" \
+                  bash scripts/workflow/approval-merge-continuation.sh \
                   --retract-unsafe-only "$PR" "$REPO"
                 protective_rc=$?
                 set -e
@@ -872,6 +881,7 @@ jobs:
         env:
           AUTHOR_TOKEN: ${{ secrets.AUTHOR_MERGE_TOKEN }}
           WORKFLOW_TOKEN: ${{ github.token }}
+          QUEUE_POLICY_TOKEN: ${{ secrets.MERGE_QUEUE_POLICY_TOKEN }}
           # Routes ONLY the review-feedback-accounting.sh call inside
           # approval-merge-continuation.sh through GITHUB_TOKEN instead of the
           # author token used by normal continuation (#1101, CodeRabbit on PR
@@ -894,7 +904,8 @@ jobs:
           while IFS= read -r PR; do
             [ -n "$PR" ] || continue
             set +e
-            GH_TOKEN="$WORKFLOW_TOKEN" bash scripts/workflow/approval-merge-continuation.sh \
+            GH_TOKEN="$WORKFLOW_TOKEN" MERGEPATH_QUEUE_POLICY_TOKEN="$QUEUE_POLICY_TOKEN" \
+              bash scripts/workflow/approval-merge-continuation.sh \
               --retract-unsafe-only "$PR" "$REPO"
             protective_rc=$?
             if [ "$protective_rc" -eq 0 ] && [ -z "${AUTHOR_TOKEN:-}" ]; then
@@ -902,6 +913,7 @@ jobs:
               rc=0
             elif [ "$protective_rc" -eq 0 ]; then
               GH_TOKEN="$AUTHOR_TOKEN" MERGEPATH_PROTECTIVE_TOKEN="$WORKFLOW_TOKEN" \
+                MERGEPATH_QUEUE_POLICY_TOKEN="$QUEUE_POLICY_TOKEN" \
                 MERGEPATH_PROTECTIVE_RETRACTION_DONE=1 \
                 bash scripts/workflow/approval-merge-continuation.sh "$PR" "$REPO"
               rc=$?

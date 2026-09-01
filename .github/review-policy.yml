@@ -132,6 +132,32 @@ default_external_reviewer: nathanpayne-codex
 author_identity: nathanjohnpayne
 
 # ---------------------------------------------------------------------------
+# Native merge-queue rollout (#1058)
+# ---------------------------------------------------------------------------
+# This is deliberately dark until organization ownership, queue/protection
+# topology, a SHA-pinned organization required-workflow rule, credentials, an
+# empty queue, and drained legacy runs are audited. The required workflow is
+# an identity-bound GitHub ruleset primitive; an ordinary same-name Actions
+# check from pull-request code is not the merge authority.
+# Canary mode is merged through the old one-shot path with a future activation
+# instant and predeclares the exact canary PR/head plus one transition PR. The
+# transition number is predeclared, but its future commit hash is not: a later
+# native owner action binds that exact head. It may clear the selectors into
+# `enabled` after the canary merges, or into `disabled` to abort the canary.
+# Consumers omit these local keys and therefore remain disabled.
+merge_queue_rollout_mode: disabled
+merge_queue_canary_pr: 0
+merge_queue_canary_head: ""
+merge_queue_promotion_pr: 0
+merge_queue_enabled_at: ""
+merge_queue_ruleset_id: 0
+merge_queue_target_repository_id: 0
+merge_queue_required_workflow_repository: ""
+merge_queue_required_workflow_repository_id: 0
+merge_queue_required_workflow_ref: ""
+merge_queue_required_workflow_sha: ""
+
+# ---------------------------------------------------------------------------
 # Review-feedback disposition policy (#574)
 # ---------------------------------------------------------------------------
 # Controls which review findings require disposition before merge. A
