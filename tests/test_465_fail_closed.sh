@@ -359,7 +359,7 @@ fi
 if [ ! -f "$W/codex-p1-gate.yml" ]; then
   echo "SKIP: D12 renderer arity decision (#1221) ($W/codex-p1-gate.yml absent)"; SKIP=$((SKIP + 1))
 else
-  G1221_REND="$(awk '/\$g1221_render_ok" = 1 \] &&/ { exit } /^ *g1221_render_ok=1$/ { grab = 1 } grab { sub(/^ +/, ""); print }' "$W/codex-p1-gate.yml")"
+  G1221_REND="$(awk '/^ *if \[ "\$g1221_render_ok" = 1 \]; then/ { exit } /^ *g1221_render_ok=1$/ { grab = 1 } grab { sub(/^ +/, ""); print }' "$W/codex-p1-gate.yml")"
   if [ -z "$G1221_REND" ]; then
     fail "D12: could not extract the renderer arity decision from $W/codex-p1-gate.yml (#1221)"
   else
@@ -367,7 +367,7 @@ else
     mkdir -p "$G1221_RDIR/scripts" "$G1221_RDIR/.github/workflows"
     g1221_rend_run() {
       ( cd "$G1221_RDIR" && set -euo pipefail && eval "$G1221_REND" \
-        && echo "ok=$g1221_render_ok legacy=$g1221_render_legacy" ) 2>&1
+        && echo "ok=$g1221_render_ok" ) 2>&1
     }
     printf '#!/bin/sh\n' > "$G1221_RDIR/scripts/render-feedback-archive.sh"
     chmod +x "$G1221_RDIR/scripts/render-feedback-archive.sh"
@@ -378,33 +378,24 @@ else
     # reintroduced the deadlock this guard exists to remove. Every fixture
     # below therefore carries the REAL guard, copied out of the workflow, and
     # varies only the invocation.
+    # The arity probe was removed after measuring the fleet: hub and all seven
+    # consumers already carry the `5..6` renderer, so the legacy branch was
+    # unreachable -- and it could not have preserved a link-only GHAS body
+    # anyway, because the pre-#1124 renderer has no tier concept. What remains
+    # is the ABSENCE case, and the fixture carries the real guard so the probe
+    # is exercised against its own text.
     G1221_GUARD_TEXT="$(sed -n '/g1221_render_ok=1/,/^            fi$/p' "$W/codex-p1-gate.yml")"
-    g1221_fixture() {  # <invocation-line-block>
-      { printf '%s\n' "$G1221_GUARD_TEXT"; printf '%s\n' "$1"; } \
-        > "$G1221_RDIR/.github/workflows/codex-p1-gate.yml"
-    }
-    G1221_CALL6='            scripts/render-feedback-archive.sh \
-              "$source_kind" "$source_id" "$source_login" "$archived_at" "$previous_file" "$ghas_tier" \
-              >"$archive_records_file"'
-    G1221_CALL5='            scripts/render-feedback-archive.sh \
-              "$source_kind" "$source_id" "$source_login" "$archived_at" "$previous_file" \
-              >"$archive_records_file"'
     if [ -z "$G1221_GUARD_TEXT" ]; then
       fail "D12: could not copy the renderer guard out of $W/codex-p1-gate.yml for the fixtures (#1221)"
     else
-      g1221_fixture "$G1221_CALL6"
-      if g1221_rend_run | grep -q 'ok=1 legacy=0'; then
-        pass "D12: guard present and the default branch passes the tier argument -> six-argument renderer (#1221)"
+      { printf '%s\n' "$G1221_GUARD_TEXT"
+        printf '            scripts/render-feedback-archive.sh \\\n              "$source_kind" "$source_id" "$source_login" "$archived_at" "$previous_file" "$ghas_tier" \\\n              >"$archive_records_file"\n'
+      } > "$G1221_RDIR/.github/workflows/codex-p1-gate.yml"
+      if g1221_rend_run | grep -q 'ok=1'; then
+        pass "D12: renderer present -> archiving proceeds (#1221)"
       else
-        fail "D12: renderer decision did not select the six-argument form with the guard present (#1221)"
+        fail "D12: renderer present but the guard did not proceed (#1221)"
       fi
-      g1221_fixture "$G1221_CALL5"
-      if g1221_rend_run | grep -q 'ok=1 legacy=1'; then
-        pass "D12: guard present but the default branch calls with five arguments -> five-argument renderer, so the probe does not match ITSELF (#1221)"
-      else
-        fail "D12: the renderer probe matched its own predicate -- it would call a five-argument renderer with six arguments (#1221)"
-      fi
-      # Renderer absent and unreferenced -> first delivery, skip archiving.
       rm -f "$G1221_RDIR/scripts/render-feedback-archive.sh"
       printf 'unrelated\n' > "$G1221_RDIR/.github/workflows/codex-p1-gate.yml"
       if g1221_rend_run | grep -q 'ok=0'; then
@@ -412,7 +403,6 @@ else
       else
         fail "D12: renderer absence did not degrade (#1221)"
       fi
-      # Renderer absent but REFERENCED -> breakage, fail closed.
       printf 'scripts/render-feedback-archive.sh is referenced here\n' > "$G1221_RDIR/.github/workflows/codex-p1-gate.yml"
       G1221_ROUT="$(g1221_rend_run || true)"
       if printf '%s' "$G1221_ROUT" | grep -q '::error::' && ! printf '%s' "$G1221_ROUT" | grep -q 'ok='; then
