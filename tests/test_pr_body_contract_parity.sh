@@ -364,6 +364,54 @@ g1192_rejects "blockquote whose content is U+3000 does not open a top-level mark
   $'> 　\nAuthoring-Agent: claude\n'
 g1192_rejects "nested-marker case stays rejected under the blankness fix" \
   $'>  \n> Authoring-Agent: claude\n'
+
+# A quote with four content-indent columns starts with code, not a paragraph.
+# Its next unprefixed marker is top-level; hiding it can conceal a duplicate.
+for separator in $' ' $'\342\200\250' $'\342\200\251'; do
+  g1192_accepts "code-first Unicode quote leaves the next marker top-level" \
+    ">     $separator"$'\nAuthoring-Agent: claude\n'
+  g1192_rejects "four quote-padding spaces still open a Unicode paragraph" \
+    ">    $separator"$'\nAuthoring-Agent: claude\n'
+  duplicate_body=$'Authoring-Agent: codex\n\n'">     $separator"$'\nAuthoring-Agent: claude\n'
+  got_count="$(pr_body_authoring_agent_count "$duplicate_body")"
+  got_agent="$(pr_body_authoring_agent "$duplicate_body")"
+  if [ "$got_count" = 2 ] && [ -z "$got_agent" ]; then
+    ok "#1192: code-first Unicode quote cannot hide a duplicate identity"
+  else
+    bad "#1192: code-first quote expected duplicate count=2 and no author, got $got_count/$got_agent"
+  fi
+done
+g1192_accepts "the same code-first quote rule applies to ordinary content" \
+  $'>     text\nAuthoring-Agent: claude\n'
+g1192_rejects "ordinary content after four quote-padding spaces stays nested" \
+  $'>    text\nAuthoring-Agent: claude\n'
+# Tabs expand from the complete marker's physical column. One optional
+# padding column belongs to the marker; any partial tab remains indentation.
+g1192_rejects "quote tab plus one space still opens a Unicode paragraph" \
+  $'>\t  \nAuthoring-Agent: claude\n'
+g1192_accepts "quote tab plus two spaces opens Unicode code" \
+  $'>\t   \nAuthoring-Agent: claude\n'
+g1192_rejects "one leading space changes the quote tab stop" \
+  $' >\t   \nAuthoring-Agent: claude\n'
+g1192_accepts "one leading space with tab plus three spaces opens code" \
+  $' >\t    \nAuthoring-Agent: claude\n'
+g1192_rejects "two leading spaces change the quote tab stop" \
+  $'  >\t    \nAuthoring-Agent: claude\n'
+g1192_accepts "two leading spaces with tab plus four spaces opens code" \
+  $'  >\t     \nAuthoring-Agent: claude\n'
+g1192_rejects "three leading spaces plus one quote tab stays a paragraph" \
+  $'   >\t \nAuthoring-Agent: claude\n'
+g1192_accepts "three leading spaces plus quote tab and space opens code" \
+  $'   >\t  \nAuthoring-Agent: claude\n'
+g1192_rejects "quote space-tab-space retains partial-tab paragraph padding" \
+  $'> \t  \nAuthoring-Agent: claude\n'
+g1192_accepts "quote space-tab-two-spaces starts indented code" \
+  $'> \t   \nAuthoring-Agent: claude\n'
+g1192_accepts "two quote tabs start indented code" \
+  $'>\t\t \nAuthoring-Agent: claude\n'
+g1192_accepts "wide ASCII-only quote padding stays genuinely blank" \
+  $'>     \nAuthoring-Agent: claude\n'
+
 g1192_rejects "bullet item whose content is U+2003 does not open a top-level marker" \
   $'-  \nAuthoring-Agent: claude\n'
 g1192_rejects "star item whose content is U+2003 does not open a top-level marker" \

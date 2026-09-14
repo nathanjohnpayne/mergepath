@@ -81,6 +81,14 @@ function isContainerMarker(line) {
 function opensLazyParagraph(line) {
   const blockquote = line.match(BLOCKQUOTE_RE);
   if (blockquote) {
+    // One optional padding column belongs to the quote marker. Four more
+    // columns start indented code, which cannot have lazy continuations.
+    const markerColumn = blockquote[0].length;
+    let padding = 0;
+    for (const char of line.slice(markerColumn).match(/^[ \t]*/)[0]) {
+      padding += char === '\t' ? 4 - ((markerColumn + padding) % 4) : 1;
+    }
+    if (padding > 4) return false;
     const remainder = line.slice(blockquote[0].length).replace(/^ /, '');
     return !BLANK_LINE_RE.test(remainder) && !interruptsParagraph(remainder);
   }
