@@ -2674,9 +2674,10 @@ out="$(PATH="$BIN:$PATH" MERGEPATH_REVIEW_POLICY_PATH="$POLICY_ON" CODEX_BIN="$B
   P4B_FAKE_LIVE_HEAD=def456 \
   bash "$ORCH" 137 --repo o/r --author claude --head abc123 --diff-file "$DIFF" 2>/dev/null)"; rc=$?
 set -e
-if [ "$rc" = 4 ] \
-   && printf '%s' "$out" | jq -r '.reason' | grep -q "refusing to file post-review issues"; then
-  pass "#674: head drift refuses BEFORE issue filing"
+if [ "$rc" = 10 ] \
+   && [ "$(printf '%s' "$out" | jq -r '.infrastructure_error')" = true ] \
+   && printf '%s' "$out" | jq -r '.reason' | grep -q "head moved"; then
+  pass "#674: head drift stops before issue filing with no stale-head authority"
 else fail "#674 head-drift pre-check (rc=$rc): $out"; fi
 [ ! -s "$DRIFT_ISSUE_LOG" ] \
   && pass "#674: no issues created for a drifted head" || fail "#674: issues created despite head drift"
@@ -2789,7 +2790,7 @@ DRIFT2_ISSUE_LOG="$WORK/issue-drift2.log"; : > "$DRIFT2_ISSUE_LOG"
 set +e
 out="$(PATH="$BIN:$PATH" MERGEPATH_REVIEW_POLICY_PATH="$POLICY_ON" CODEX_BIN="$BIN/fake-codex-approve-p2" \
   OP_PREFLIGHT_AUTHOR_PAT=fake-author-pat P4B_ISSUE_LOG="$DRIFT2_ISSUE_LOG" \
-  P4B_FAKE_LIVE_HEAD=abc123 P4B_FAKE_LIVE_HEAD2=def456 \
+  P4B_FAKE_LIVE_HEAD=abc123 P4B_FAKE_LIVE_HEAD2=def456 P4B_FAKE_LIVE_HEAD2_FROM=3 \
   P4B_GH_AS_REVIEWER="$BIN/fake-gh-as-reviewer" P4B_GH_AS_AUTHOR="$BIN/fake-gh-as-author" P4B_WRAPPER_LOG="$WORK/p4b674-drift2-wrapper.log" \
   bash "$ORCH" 145 --repo o/r --author claude --head abc123 --diff-file "$DIFF" 2>/dev/null)"; rc=$?
 set -e
@@ -2841,7 +2842,7 @@ LATE_ISSUE_LOG="$WORK/issue-late-drift.log"; : > "$LATE_ISSUE_LOG"
 set +e
 out="$(PATH="$BIN:$PATH" MERGEPATH_REVIEW_POLICY_PATH="$POLICY_ON" CODEX_BIN="$BIN/fake-codex-approve-p2" \
   OP_PREFLIGHT_AUTHOR_PAT=fake-author-pat P4B_ISSUE_LOG="$LATE_ISSUE_LOG" \
-  P4B_FAKE_LIVE_HEAD=abc123 P4B_FAKE_LIVE_HEAD2=def456 P4B_FAKE_LIVE_HEAD2_FROM=3 \
+  P4B_FAKE_LIVE_HEAD=abc123 P4B_FAKE_LIVE_HEAD2=def456 P4B_FAKE_LIVE_HEAD2_FROM=4 \
   P4B_GH_AS_REVIEWER="$BIN/fake-gh-as-reviewer" P4B_GH_AS_AUTHOR="$BIN/fake-gh-as-author" P4B_WRAPPER_LOG="$WORK/p4b674-late-wrapper.log" \
   bash "$ORCH" 147 --repo o/r --author claude --head abc123 --diff-file "$DIFF" 2>/dev/null)"; rc=$?
 set -e
@@ -2885,11 +2886,11 @@ out="$(PATH="$BIN:$PATH" MERGEPATH_REVIEW_POLICY_PATH="$POLICY_ON" CODEX_BIN="$B
   P4B_GH_AS_REVIEWER="$BIN/fake-gh-as-reviewer" P4B_GH_AS_AUTHOR="$BIN/fake-gh-as-author" P4B_WRAPPER_LOG="$WRAPPER_LOG" P4B_FAKE_LIVE_HEAD=def456 \
   bash "$ORCH" 127 --repo o/r --author claude --head abc123 --diff-file "$DIFF" 2>/dev/null)"; rc=$?
 set -e
-if [ "$rc" = 4 ] \
-   && [ "$(printf '%s' "$out" | jq -r '.fell_back_to_manual')" = "true" ] \
-   && [ "$(printf '%s' "$out" | jq -r '.reason')" = "PR head changed during review (reviewed abc123, live def456)" ] \
+if [ "$rc" = 10 ] \
+   && [ "$(printf '%s' "$out" | jq -r '.infrastructure_error')" = "true" ] \
+   && printf '%s' "$out" | jq -r '.reason' | grep -q "head moved" \
    && [ ! -e "$WRAPPER_LOG" ]; then
-  pass "live head drift before posting → manual fallback, no review write"
+  pass "live head drift before posting → authority stop, no review write"
 else fail "stale-head guard (rc=$rc, out=$out, wrapper_log=$(test -e "$WRAPPER_LOG" && cat "$WRAPPER_LOG" || true))"; fi
 
 WRAPPER_LOG="$WORK/wrapper-success.log"
@@ -3821,8 +3822,19 @@ emit() {
 }
 case "$endpoint" in
   repos/owner/repo/issues/7/comments)
+    comments_json=${P4B_TEST_COMMENTS_JSON-[]}
+    if [ -n "${P4B_TEST_COMMENTS_RACE_FILE:-}" ]; then
+      cn=$(cat "$P4B_TEST_COMMENTS_RACE_FILE" 2>/dev/null || printf 0)
+      cn=$((cn + 1)); printf '%s\n' "$cn" >"$P4B_TEST_COMMENTS_RACE_FILE"
+      [ "$cn" -lt "${P4B_TEST_COMMENTS_FAIL_AFTER:-999}" ] || exit 42
+      if [ "$cn" -ge "${P4B_TEST_COMMENTS_CHANGE_AFTER:-999}" ]; then
+        comments_json=${P4B_TEST_COMMENTS_JSON_AFTER-$comments_json}
+      fi
+    fi
     [ "${P4B_TEST_COMMENTS_FAIL:-false}" != true ] || exit 42
-    printf '%s\n' "${P4B_TEST_COMMENTS_JSON-[]}" ;;
+    printf '%s\n' "$comments_json" ;;
+  repos/owner/repo/issues/7/timeline)
+    printf '%s\n' "${P4B_TEST_TIMELINE_JSON-[]}" ;;
   repos/owner/repo/compare/*)
     # #1335: the carry-forward's changed-file set, bound to the head by the
     # compare range. Content never matters (the fingerprint delegate is
@@ -3834,7 +3846,7 @@ case "$endpoint" in
     # IS the commit sha here, which keeps the per-commit config knob simple.
     [ "${P4B_TEST_CFG_FAIL:-false}" != true ] || exit 42
     sha=${endpoint##*/}
-    emit "{\"commit\":{\"tree\":{\"sha\":\"$sha\"}}}" ;;
+    emit "{\"commit\":{\"committer\":{\"date\":\"${P4B_TEST_COMMIT_DATE:-2026-09-26T00:00:00Z}\"},\"tree\":{\"sha\":\"$sha\"}}}" ;;
   repos/owner/repo/git/trees/*)
     # P4B_TEST_CFG_<tree> is the .coderabbit.yml blob at that commit
     # (default: the same blob everywhere; "none" = no config file).
@@ -3847,13 +3859,46 @@ case "$endpoint" in
     else
       emit "{\"tree\":[{\"path\":\"README.md\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"r\"},{\"path\":\".coderabbit.yml\",\"mode\":\"$mode\",\"type\":\"blob\",\"sha\":\"$blob\"}]}"
     fi ;;
-  repos/owner/repo/pulls/7)
-    emit "{\"head\":{\"sha\":\"${P4B_TEST_LIVE_HEAD:-abc123}\"},\"base\":{\"sha\":\"${P4B_TEST_BASE_SHA:-3333333333333333333333333333333333333333}\"}}" ;;
+  repos/owner/repo/pulls/7|repos/o/r/pulls/814)
+    head_sha=${P4B_TEST_LIVE_HEAD:-abc123}
+    if [ -n "${P4B_TEST_HEAD_RACE_FILE:-}" ]; then
+      hn=$(cat "$P4B_TEST_HEAD_RACE_FILE" 2>/dev/null || printf 0)
+      hn=$((hn + 1)); printf '%s\n' "$hn" >"$P4B_TEST_HEAD_RACE_FILE"
+      [ "$hn" -lt "${P4B_TEST_HEAD_RACE_AFTER:-1}" ] || head_sha=${P4B_TEST_LIVE_HEAD_AFTER:-def456}
+    fi
+    base_sha=${P4B_TEST_BASE_SHA:-3333333333333333333333333333333333333333}
+    if [ -n "${P4B_TEST_BASE_RACE_FILE:-}" ]; then
+      n=$(cat "$P4B_TEST_BASE_RACE_FILE" 2>/dev/null || printf 0)
+      n=$((n + 1)); printf '%s\n' "$n" >"$P4B_TEST_BASE_RACE_FILE"
+      [ "$n" -lt 2 ] || base_sha=${P4B_TEST_BASE_SHA_AFTER:-4444444444444444444444444444444444444444}
+    fi
+    emit "{\"head\":{\"sha\":\"$head_sha\"},\"base\":{\"ref\":\"${P4B_TEST_BASE_REF:-main}\",\"sha\":\"$base_sha\",\"repo\":{\"default_branch\":\"${P4B_TEST_DEFAULT_BRANCH:-main}\"}}}" ;;
   *)
     printf '[]\n' ;;
 esac
 EOF
 chmod +x "$WORK/barrier-bin/gh"
+cat >"$WORK/barrier-bin/resolve-policy" <<'EOF'
+#!/bin/sh
+set -eu
+default=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --default-config) default=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+source_path="${P4B_TEST_BASE_POLICY_PATH:-$default}"
+[ -r "$source_path" ] || exit 2
+tmp=$(mktemp "${TMPDIR:-/tmp}/p4b-test-policy.XXXXXX")
+cp "$source_path" "$tmp"
+printf '%s\n' "$tmp"
+EOF
+chmod +x "$WORK/barrier-bin/resolve-policy"
+# Every later orchestrator fixture inherits the same governing-policy shim.
+# It materializes the fixture's own policy unless a test supplies a distinct
+# base policy, matching the production resolver's ownership contract.
+export P4B_RESOLVE_BASE_POLICY="$WORK/barrier-bin/resolve-policy"
 
 _barrier() { # <cx_rc> <cr_rc> <cr_json> [policy] [head]
   printf '#!/bin/sh\nexit %s\n' "$1" >"$WORK/stub-cx.sh"
@@ -3862,12 +3907,22 @@ _barrier() { # <cx_rc> <cr_rc> <cr_json> [policy] [head]
   (
     export MERGEPATH_REVIEW_POLICY_PATH="${4:-$WORK/barrier-both.yml}"
     export P4B_ACCT_STATE_DIR="$WORK/barrier-state"
-    export P4B_CODEX_REVIEW_CHECK="$WORK/stub-cx.sh"
+    export P4B_CODEX_REVIEW_CHECK="${P4B_TEST_CODEX_STUB:-$WORK/stub-cx.sh}"
+    export P4B_TEST_CODEX_RECHECK_MARKER="${P4B_TEST_CODEX_RECHECK_MARKER:-$WORK/codex-recheck.marker}"
     export P4B_CODERABBIT_WAIT="$WORK/stub-cr.sh"
+    export P4B_RESOLVE_BASE_POLICY="$WORK/barrier-bin/resolve-policy"
     export P4B_TEST_COMMENTS_JSON="${P4B_TEST_COMMENTS_JSON-[]}" P4B_TEST_LIVE_HEAD="${P4B_TEST_LIVE_HEAD:-${5:-abc123}}"
     export P4B_TEST_COMMENTS_FAIL="${P4B_TEST_COMMENTS_FAIL:-false}"
+    export P4B_TEST_COMMENTS_RACE_FILE="${P4B_TEST_COMMENTS_RACE_FILE:-}" P4B_TEST_COMMENTS_FAIL_AFTER="${P4B_TEST_COMMENTS_FAIL_AFTER:-999}"
+    export P4B_TEST_COMMENTS_CHANGE_AFTER="${P4B_TEST_COMMENTS_CHANGE_AFTER:-999}" P4B_TEST_COMMENTS_JSON_AFTER="${P4B_TEST_COMMENTS_JSON_AFTER:-}"
+    export P4B_TEST_TIMELINE_JSON="${P4B_TEST_TIMELINE_JSON-[]}"
+    export P4B_TEST_COMMIT_DATE="${P4B_TEST_COMMIT_DATE:-2026-09-26T00:00:00Z}"
+    export P4B_TEST_BASE_REF="${P4B_TEST_BASE_REF:-main}" P4B_TEST_BASE_SHA="${P4B_TEST_BASE_SHA:-3333333333333333333333333333333333333333}"
+    export P4B_TEST_DEFAULT_BRANCH="${P4B_TEST_DEFAULT_BRANCH:-main}" P4B_TEST_BASE_RACE_FILE="${P4B_TEST_BASE_RACE_FILE:-}" P4B_TEST_BASE_SHA_AFTER="${P4B_TEST_BASE_SHA_AFTER:-4444444444444444444444444444444444444444}"
+    export P4B_TEST_HEAD_RACE_FILE="${P4B_TEST_HEAD_RACE_FILE:-}" P4B_TEST_HEAD_RACE_AFTER="${P4B_TEST_HEAD_RACE_AFTER:-1}" P4B_TEST_LIVE_HEAD_AFTER="${P4B_TEST_LIVE_HEAD_AFTER:-def456}"
+    export P4B_TEST_BASE_POLICY_PATH="${P4B_TEST_BASE_POLICY_PATH-}"
     export PATH="$WORK/barrier-bin:$PATH"
-    p4b_same_head_barrier owner/repo 7 "${5:-abc123}" rev-bot true
+    p4b_same_head_barrier owner/repo 7 "${5:-abc123}" rev-bot true "${6:-all}"
   )
 }
 
@@ -3997,7 +4052,7 @@ out="$(P4B_TEST_COMMENTS_JSON="$_malformed" P4B_TEST_LIVE_HEAD="$_p4a_head" \
 
 out="$(P4B_TEST_COMMENTS_FAIL=true P4B_TEST_LIVE_HEAD="$_p4a_head" \
   _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/barrier-both.yml" "$_p4a_head")" && rc=0 || rc=$?
-[ "$rc" = 2 ] || bad="$bad unreadable-not-escalated"
+[ "$rc" = 4 ] || bad="$bad unreadable-not-fail-closed"
 [ "$(printf '%s' "$out" | jq -r '.codex_evidence')" = unreadable ] || bad="$bad unreadable-evidence"
 
 # The canonical paginated-list reader must reject response streams that a
@@ -4010,14 +4065,14 @@ for _stream_case in empty null mixed; do
   esac
   out="$(P4B_TEST_COMMENTS_JSON="$_stream" P4B_TEST_LIVE_HEAD="$_p4a_head" \
     _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/barrier-both.yml" "$_p4a_head")" && rc=0 || rc=$?
-  [ "$rc" = 2 ] || bad="$bad ${_stream_case}-stream-not-escalated"
+  [ "$rc" = 4 ] || bad="$bad ${_stream_case}-stream-not-fail-closed"
   [ "$(printf '%s' "$out" | jq -r '.codex_evidence')" = unreadable ] \
     || bad="$bad ${_stream_case}-stream-evidence"
 done
 
 out="$(P4B_TEST_COMMENTS_JSON="$_current" P4B_TEST_LIVE_HEAD="$_p4a_old" \
   _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/barrier-both.yml" "$_p4a_head")" && rc=0 || rc=$?
-[ "$rc" = 2 ] || bad="$bad drift-not-escalated"
+[ "$rc" = 4 ] || bad="$bad drift-not-fail-closed"
 printf '%s' "$out" | jq -e '.reason | test("head moved")' >/dev/null 2>&1 || bad="$bad drift-reason"
 
 out="$(P4B_TEST_COMMENTS_JSON="$_current" P4B_TEST_LIVE_HEAD="$_p4a_head" \
@@ -4027,6 +4082,259 @@ if [ -z "$bad" ]; then
   pass "#1085: a durable current-head timeout opens Phase 4b; pending, superseded, stale, malformed, drift, and no-substitute remain distinct"
 else
   fail "#1085: Phase 4a timeout handoff routing wrong:$bad"
+fi
+
+# #1305: a spent governing request budget is a human-tiebreaker stop, never
+# authority for the Phase 4b adapter. The candidate policy deliberately raises
+# its own cap; the separate base fixture must still govern.
+cat >"$WORK/cap-candidate.yml" <<'EOF'
+author_identity: nathanjohnpayne
+coderabbit:
+  enabled: false
+  max_wait_seconds: 100
+codex:
+  enabled: true
+  max_review_rounds: 100
+  reaction_freshness_window_seconds: 1800
+EOF
+cat >"$WORK/cap-base.yml" <<'EOF'
+author_identity: nathanjohnpayne
+coderabbit:
+  enabled: false
+  max_wait_seconds: 100
+codex:
+  enabled: true
+  max_review_rounds: 2
+  reaction_freshness_window_seconds: 7200
+EOF
+cat >"$WORK/cap-base-zero-wait.yml" <<'EOF'
+author_identity: nathanjohnpayne
+coderabbit:
+  enabled: false
+  max_wait_seconds: 0
+codex:
+  enabled: true
+  max_review_rounds: 2
+  reaction_freshness_window_seconds: 1800
+EOF
+cat >"$WORK/cap-noauthor.yml" <<'EOF'
+coderabbit:
+  enabled: false
+  max_wait_seconds: 100
+codex:
+  enabled: true
+  max_review_rounds: 0
+EOF
+_cap_now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+_cap_old='[{"id":5101,"user":{"login":"nathanjohnpayne"},"body":"@codex review","created_at":"2026-08-01T00:00:00Z"},{"id":5102,"user":{"login":"nathanjohnpayne"},"body":"@CODEX REVIEW","created_at":"2026-08-02T00:00:00Z"}]'
+_cap_final=$(printf '%s' "$_cap_old" | jq -c --arg now "$_cap_now" '.[1].created_at=$now')
+bad=""
+# Request selection must use the target branch's governing freshness window,
+# not the candidate/trusted checkout's local value.
+_governing_budget="$({
+  export P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml"
+  crqe_governing_budget owner/repo 7 "$WORK/cap-candidate.yml" nathanjohnpayne "$WORK/barrier-bin/resolve-policy"
+})" || _governing_budget=''
+[ "$(printf '%s' "$_governing_budget" | jq -r '.reaction_freshness_window_seconds // empty')" = 7200 ] \
+  || bad="$bad governing-freshness-not-carried"
+rm -rf "$WORK/barrier-state/phase-4b-barrier"
+out="$(P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml" P4B_TEST_COMMENTS_JSON="$_cap_old" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 3 ] || bad="$bad exhausted-not-tiebreak"
+printf '%s' "$out" | jq -e '.decision == "human-tiebreaker" and .request_budget.request_attempts == 2 and .request_budget.max_request_attempts == 2 and (.reason | contains("request cap exhausted"))' >/dev/null 2>&1 || bad="$bad exhausted-payload"
+
+out="$(
+  export MERGEPATH_REVIEW_POLICY_PATH="$WORK/cap-noauthor.yml"
+  export P4B_RESOLVE_BASE_POLICY="$WORK/barrier-bin/resolve-policy"
+  export P4B_TEST_BASE_POLICY_PATH="$WORK/cap-noauthor.yml"
+  export P4B_TEST_COMMENTS_JSON='[]' P4B_TEST_LIVE_HEAD="$_p4a_head"
+  export P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' P4B_TEST_TIMELINE_JSON='[]'
+  export PATH="$WORK/barrier-bin:$PATH"
+  p4b_codex_request_budget_state owner/repo 7 "$_p4a_head"
+)" && rc=0 || rc=$?
+[ "$rc" = 0 ] \
+  && [ "$(printf '%s' "$out" | jq -r .state)" = exhausted ] \
+  && [ "$(printf '%s' "$out" | jq -r .max_request_attempts)" = 0 ] \
+  || bad="$bad omitted-author-default"
+
+# Even an available request budget has no authority to classify an obsolete
+# reviewed head. The live-head fence precedes every successful budget state.
+out="$(
+  export MERGEPATH_REVIEW_POLICY_PATH="$WORK/cap-candidate.yml"
+  export P4B_RESOLVE_BASE_POLICY="$WORK/barrier-bin/resolve-policy"
+  export P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml"
+  export P4B_TEST_COMMENTS_JSON='[]' P4B_TEST_LIVE_HEAD="$_p4a_old"
+  export PATH="$WORK/barrier-bin:$PATH"
+  p4b_codex_request_budget_state owner/repo 7 "$_p4a_head"
+)" && rc=0 || rc=$?
+[ "$rc" = 2 ] && [ "$(printf '%s' "$out" | jq -r .state)" = drift ] \
+  || bad="$bad available-budget-skipped-head-fence"
+
+# Governing policy authority is bound to the same stable PR tuple as the head.
+# A base retarget/advance with an unchanged head invalidates the cap read.
+_base_race="$WORK/cap-base-race.count"
+rm -f "$_base_race"
+out="$(P4B_TEST_BASE_RACE_FILE="$_base_race" P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml" P4B_TEST_COMMENTS_JSON="$_cap_old" P4B_TEST_LIVE_HEAD="$_p4a_head" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 4 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = error ] \
+  || bad="$bad governing-base-race-not-fail-closed"
+
+# A diagnostic report about a newly moved live head cannot open the NEW
+# cap-only missing-adapter path for the stale reviewed head.
+out="$(P4B_TEST_LIVE_HEAD="$_p4a_old" _barrier 0 0 "{\"head_sha\":\"$_p4a_old\"}" "$WORK/cap-candidate.yml" "$_p4a_head" cap-only)" && rc=0 || rc=$?
+[ "$rc" = 4 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = error ] \
+  || bad="$bad cap-only-report-head-drift-opened"
+
+rm -rf "$WORK/barrier-state/phase-4b-barrier"
+out="$(P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml" P4B_TEST_COMMENTS_JSON="$_cap_final" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 1 ] || bad="$bad final-request-not-polled"
+printf '%s' "$out" | jq -e '.codex_evidence == "request-cap-final-pending"' >/dev/null 2>&1 || bad="$bad final-request-evidence"
+
+rm -rf "$WORK/barrier-state/phase-4b-barrier"
+out="$(P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base-zero-wait.yml" P4B_TEST_COMMENTS_JSON="$_cap_final" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-base-zero-wait.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 3 ] || bad="$bad final-wait-exhaustion-not-tiebreak"
+printf '%s' "$out" | jq -e '.codex_evidence == "request-cap-final-wait-exhausted"' >/dev/null 2>&1 || bad="$bad final-wait-exhaustion-evidence"
+
+# The final request may report while the zero/expired local wait is being
+# evaluated. That terminal result wins over the non-retryable human stop.
+cat >"$WORK/stub-cx-report-on-recheck.sh" <<'EOF'
+#!/bin/sh
+if [ -e "$P4B_TEST_CODEX_RECHECK_MARKER" ]; then
+  exit 0
+fi
+: >"$P4B_TEST_CODEX_RECHECK_MARKER"
+exit 1
+EOF
+chmod +x "$WORK/stub-cx-report-on-recheck.sh"
+rm -rf "$WORK/barrier-state/phase-4b-barrier"
+rm -f "$WORK/codex-recheck.marker"
+out="$(P4B_TEST_CODEX_STUB="$WORK/stub-cx-report-on-recheck.sh" P4B_TEST_CODEX_RECHECK_MARKER="$WORK/codex-recheck.marker" P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base-zero-wait.yml" P4B_TEST_COMMENTS_JSON="$_cap_final" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-base-zero-wait.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 0 ] && [ "$(printf '%s' "$out" | jq -r .codex_evidence)" = signal ] \
+  || bad="$bad final-wait-report-race-not-rechecked"
+
+# Unreadable terminal evidence is never equivalent to "no result" at either
+# cap stop. It must take the authority-error path instead of exit 8.
+for _terminal_case in immediate final-wait; do
+  _comments_race="$WORK/${_terminal_case}-comments-race.count"
+  rm -f "$_comments_race" "$WORK/codex-recheck.marker" "$WORK/barrier-state/phase-4b-barrier/owner-repo-pr7-$_p4a_head.pending"
+  if [ "$_terminal_case" = immediate ]; then
+    _race_comments="$_cap_old"; _race_policy="$WORK/cap-base.yml"
+  else
+    _race_comments="$_cap_final"; _race_policy="$WORK/cap-base-zero-wait.yml"
+  fi
+  out="$(P4B_TEST_COMMENTS_RACE_FILE="$_comments_race" P4B_TEST_COMMENTS_FAIL_AFTER=3 P4B_TEST_BASE_POLICY_PATH="$_race_policy" P4B_TEST_COMMENTS_JSON="$_race_comments" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$_race_policy" "$_p4a_head")" && rc=0 || rc=$?
+  [ "$rc" = 4 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = error ] \
+    || bad="$bad ${_terminal_case}-unreadable-terminal-became-exit8"
+done
+
+# A head move visible only on the finishing sample invalidates both a newly
+# reported diagnostic and an otherwise-empty terminal resample.
+_head_race="$WORK/immediate-head-race.count"
+rm -f "$_head_race" "$WORK/codex-recheck.marker"
+out="$(P4B_TEST_CODEX_STUB="$WORK/stub-cx-report-on-recheck.sh" P4B_TEST_CODEX_RECHECK_MARKER="$WORK/codex-recheck.marker" P4B_TEST_HEAD_RACE_FILE="$_head_race" P4B_TEST_HEAD_RACE_AFTER=4 P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml" P4B_TEST_COMMENTS_JSON="$_cap_old" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 4 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = error ] \
+  || bad="$bad reported-finishing-head-drift-opened"
+_head_race="$WORK/final-wait-head-race.count"
+rm -f "$_head_race" "$WORK/barrier-state/phase-4b-barrier/owner-repo-pr7-$_p4a_head.pending"
+out="$(P4B_TEST_HEAD_RACE_FILE="$_head_race" P4B_TEST_HEAD_RACE_AFTER=4 P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base-zero-wait.yml" P4B_TEST_COMMENTS_JSON="$_cap_final" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-base-zero-wait.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 4 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = error ] \
+  || bad="$bad empty-finishing-head-drift-became-exit8"
+
+# A finishing Codex report resolves only the Codex arm. Preserve the other
+# provider's state: ordinary CodeRabbit not-yet still exhausts to fallback,
+# while its terminal rate-limit refusal opens under the existing #1178 rule.
+cat >"$WORK/cap-base-zero-wait-cr.yml" <<'EOF'
+author_identity: nathanjohnpayne
+coderabbit:
+  enabled: true
+  max_wait_seconds: 0
+codex:
+  enabled: true
+  max_review_rounds: 2
+  reaction_freshness_window_seconds: 1800
+EOF
+for _cr_finish in not-yet rate-limited; do
+  rm -f "$WORK/codex-recheck.marker"
+  rm -rf "$WORK/barrier-state/phase-4b-barrier"
+  case "$_cr_finish" in
+    not-yet) _cr_json="{\"head_sha\":\"$_p4a_head\",\"probe\":{\"observed\":\"awaiting-summary\"}}" ;;
+    rate-limited) _cr_json="{\"head_sha\":\"$_p4a_head\",\"probe\":{\"observed\":\"rate_limit\"}}" ;;
+  esac
+  out="$(P4B_TEST_CODEX_STUB="$WORK/stub-cx-report-on-recheck.sh" P4B_TEST_CODEX_RECHECK_MARKER="$WORK/codex-recheck.marker" P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base-zero-wait-cr.yml" P4B_TEST_COMMENTS_JSON="$_cap_final" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 7 "$_cr_json" "$WORK/cap-base-zero-wait-cr.yml" "$_p4a_head")" && rc=0 || rc=$?
+  case "$_cr_finish" in
+    not-yet) [ "$rc" = 2 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = escalate ] || bad="$bad final-report-erased-coderabbit-wait" ;;
+    rate-limited) [ "$rc" = 0 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = open ] || bad="$bad final-report-did-not-clear-rate-limit" ;;
+  esac
+done
+
+# A trusted timeout that first appears in the finishing sample still obeys
+# allow_phase_4b_substitute=false; it cannot open an unusable Phase 4b review.
+cat >"$WORK/cap-base-zero-wait-nosub.yml" <<'EOF'
+author_identity: nathanjohnpayne
+coderabbit:
+  enabled: false
+  max_wait_seconds: 0
+codex:
+  enabled: true
+  allow_phase_4b_substitute: false
+  max_review_rounds: 2
+  reaction_freshness_window_seconds: 1800
+EOF
+_cap_timeout_marker="<!-- mergepath-phase-4a-terminal:v1 provider=codex outcome=timeout head=$_p4a_head trigger_comment_id=5102 -->"
+_cap_final_lower=$(printf '%s' "$_cap_final" | jq -c '.[1].body="@codex review"')
+_cap_final_timeout=$(printf '%s' "$_cap_final_lower" | jq -c --arg body "$_cap_timeout_marker" \
+  '. + [{id:5199,user:{login:"nathanjohnpayne"},body:$body,created_at:"2026-09-27T23:59:59Z"}]')
+_comments_race="$WORK/final-timeout-nosub-comments.count"
+rm -f "$_comments_race" "$WORK/barrier-state/phase-4b-barrier/owner-repo-pr7-$_p4a_head.pending"
+out="$(P4B_TEST_COMMENTS_RACE_FILE="$_comments_race" P4B_TEST_COMMENTS_CHANGE_AFTER=3 P4B_TEST_COMMENTS_JSON_AFTER="$_cap_final_timeout" P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base-zero-wait-nosub.yml" P4B_TEST_COMMENTS_JSON="$_cap_final_lower" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-base-zero-wait-nosub.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 2 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = escalate ] \
+  && printf '%s' "$out" | jq -e '.reason | contains("allow_phase_4b_substitute=false")' >/dev/null 2>&1 \
+  || bad="$bad final-timeout-bypassed-no-substitute(rc=$rc,out=$out)"
+
+# Current-head provider evidence wins before any budget read, even if that
+# read would fail. A trusted pre-existing timeout also keeps its old waiver.
+out="$(P4B_TEST_BASE_POLICY_PATH="$WORK/does-not-exist" P4B_TEST_COMMENTS_FAIL=true _barrier 0 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 0 ] || bad="$bad reported-did-not-win"
+out="$(P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml" P4B_TEST_COMMENTS_JSON="$_current" P4B_TEST_LIVE_HEAD="$_p4a_head" _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 0 ] && [ "$(printf '%s' "$out" | jq -r .codex_evidence)" = timeout ] || bad="$bad old-timeout-contract"
+
+# A case-insensitive final request supersedes an earlier lowercase timeout,
+# whether the final request remains eligible to poll or has expired.
+_cap_superseded=$(printf '%s' "$_current" | jq -c --arg now "$_cap_now" \
+  '. + [{id:9901,user:{login:"nathanjohnpayne"},body:"@CODEX REVIEW",created_at:$now}]')
+rm -rf "$WORK/barrier-state/phase-4b-barrier"
+out="$(P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml" P4B_TEST_COMMENTS_JSON="$_cap_superseded" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 1 ] && [ "$(printf '%s' "$out" | jq -r .codex_evidence)" = request-cap-final-pending ] || bad="$bad uppercase-final-timeout-bypass"
+_cap_superseded=$(printf '%s' "$_cap_superseded" | jq -c '.[-1].created_at="2026-08-30T00:16:00Z"')
+rm -rf "$WORK/barrier-state/phase-4b-barrier"
+out="$(P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml" P4B_TEST_COMMENTS_JSON="$_cap_superseded" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 3 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = human-tiebreaker ] || bad="$bad expired-uppercase-timeout-bypass"
+out="$(crqe_select_trigger() { return 9; }; P4B_TEST_COMMENTS_JSON="$_current" _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 4 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = error ] || bad="$bad timeout-selector-error-not-fail-closed"
+
+out="$(P4B_TEST_BASE_POLICY_PATH="$WORK/does-not-exist" P4B_TEST_COMMENTS_JSON='[]' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 4 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = error ] || bad="$bad unreadable-not-fail-closed"
+out="$(crqe_select_trigger() { return 9; }; P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml" P4B_TEST_COMMENTS_JSON="$_cap_final" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 4 ] && [ "$(printf '%s' "$out" | jq -r .request_budget.reason)" = final-request-selector-failed ] || bad="$bad selector-error-not-fail-closed"
+
+# Diagnostic infrastructure errors cannot bypass the same governing cap. A
+# readable exhausted budget stops for a human; unreadable budget evidence has
+# no authority and takes the dedicated error path.
+out="$(P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml" P4B_TEST_COMMENTS_JSON="$_cap_old" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 3 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 3 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = human-tiebreaker ] \
+  || bad="$bad diagnostic-error-bypassed-cap"
+out="$(P4B_TEST_BASE_POLICY_PATH="$WORK/does-not-exist" P4B_TEST_COMMENTS_JSON='[]' _barrier 3 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 4 ] && [ "$(printf '%s' "$out" | jq -r .decision)" = error ] \
+  || bad="$bad diagnostic-error-unreadable-budget"
+
+# Budget resolution is multi-read. If Codex reports during it, the terminal
+# recheck must observe that report before the non-retryable exit-8 decision.
+rm -f "$WORK/codex-recheck.marker"
+out="$(P4B_TEST_CODEX_STUB="$WORK/stub-cx-report-on-recheck.sh" P4B_TEST_CODEX_RECHECK_MARKER="$WORK/codex-recheck.marker" P4B_TEST_BASE_POLICY_PATH="$WORK/cap-base.yml" P4B_TEST_COMMENTS_JSON="$_cap_old" P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' _barrier 1 0 "{\"head_sha\":\"$_p4a_head\"}" "$WORK/cap-candidate.yml" "$_p4a_head")" && rc=0 || rc=$?
+[ "$rc" = 0 ] && [ "$(printf '%s' "$out" | jq -r .codex_evidence)" = signal ] \
+  || bad="$bad terminal-report-race-not-rechecked"
+if [ -z "$bad" ]; then
+  pass "#1305: governing request-cap exhaustion stops for a human while final-request polling, old timeout, and current report retain precedence"
+else
+  fail "#1305: request-cap barrier routing wrong:$bad"
 fi
 
 # An account-blocked Codex must WAIVE, not hold. Phase 4b is the documented
@@ -4093,6 +4401,7 @@ EOF
     export P4B_ACCT_STATE_DIR="$WORK/barrier-state"
     export P4B_CODEX_REVIEW_CHECK="$WORK/stub-cx.sh"
     export P4B_CODERABBIT_WAIT="$WORK/stub-cr.sh"
+    export P4B_RESOLVE_BASE_POLICY="$WORK/barrier-bin/resolve-policy"
     export PATH="$WORK/barrier-bin:$PATH"
     p4b_same_head_barrier owner/repo 7 abc123 rev-bot true
   )
@@ -4565,6 +4874,129 @@ else
   fail "#814: barrier hold path wrong (rc=$rc handoff='$(cat "$HANDOFF_LOG" 2>/dev/null)'): $out"
 fi
 
+# #1305 orchestrator contract: cap exhaustion has its own terminal exit and
+# cannot dispatch the adapter or render the authority-bearing Phase 4b handoff.
+cat >"$WORK/policy-cap-stop.yml" <<'EOF'
+available_reviewers:
+  - nathanpayne-claude
+  - nathanpayne-codex
+default_external_reviewer: nathanpayne-codex
+author_identity: nathanjohnpayne
+phase_4b_automation:
+  enabled: true
+  mode: local
+coderabbit:
+  enabled: false
+codex:
+  enabled: true
+  max_review_rounds: 0
+EOF
+: >"$HANDOFF_LOG"
+set +e
+out="$(MERGEPATH_REVIEW_POLICY_PATH="$WORK/policy-cap-stop.yml" \
+  P4B_CODEX_REVIEW_CHECK="$WORK/stub-cx-notyet.sh" \
+  P4B_GH_AS_REVIEWER="$WORK/stub-rev-guard.sh" \
+  P4B_TEST_LIVE_HEAD="$_p4a_head" \
+  P4B_HANDOFF="$BIN/fake-handoff" P4B_HANDOFF_LOG="$HANDOFF_LOG" \
+  PATH="$WORK/barrier-bin:$PATH" \
+  bash "$ORCH" 7 --repo owner/repo --author claude --head "$_p4a_head" --diff-file "$DIFF" 2>/dev/null)"; rc=$?
+set -e
+if [ "$rc" = 8 ] \
+   && [ "$(printf '%s' "$out" | jq -r '.human_tiebreaker_required')" = true ] \
+   && [ "$(printf '%s' "$out" | jq -r '.fell_back_to_manual')" = false ] \
+   && [ ! -s "$HANDOFF_LOG" ]; then
+  pass "#1305: cap exhaustion exits 8 for a human tiebreaker without adapter dispatch or Phase 4b handoff"
+else
+  fail "#1305: orchestrator cap stop wrong (rc=$rc handoff='$(cat "$HANDOFF_LOG" 2>/dev/null)'): $out"
+fi
+
+cat >"$WORK/policy-cap-final-wait.yml" <<'EOF'
+available_reviewers:
+  - nathanpayne-claude
+  - nathanpayne-codex
+default_external_reviewer: nathanpayne-codex
+author_identity: nathanjohnpayne
+phase_4b_automation:
+  enabled: true
+  mode: local
+coderabbit:
+  enabled: false
+  max_wait_seconds: 0
+codex:
+  enabled: true
+  max_review_rounds: 2
+  reaction_freshness_window_seconds: 1800
+EOF
+: >"$HANDOFF_LOG"
+set +e
+out="$(MERGEPATH_REVIEW_POLICY_PATH="$WORK/policy-cap-final-wait.yml" \
+  P4B_TEST_COMMENTS_JSON="$_cap_final" P4B_TEST_LIVE_HEAD="$_p4a_head" \
+  P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' \
+  P4B_CODEX_REVIEW_CHECK="$WORK/stub-cx-notyet.sh" \
+  P4B_GH_AS_REVIEWER="$WORK/stub-rev-guard.sh" \
+  P4B_HANDOFF="$BIN/fake-handoff" P4B_HANDOFF_LOG="$HANDOFF_LOG" \
+  PATH="$WORK/barrier-bin:$PATH" \
+  bash "$ORCH" 7 --repo owner/repo --author claude --head "$_p4a_head" --diff-file "$DIFF" 2>/dev/null)"; rc=$?
+set -e
+if [ "$rc" = 8 ] \
+   && [ "$(printf '%s' "$out" | jq -r '.barrier.codex_evidence')" = request-cap-final-wait-exhausted ] \
+   && [ "$(printf '%s' "$out" | jq -r '.fell_back_to_manual')" = false ] \
+   && [ ! -s "$HANDOFF_LOG" ]; then
+  pass "#1305: final-request wait exhaustion also exits 8 without adapter dispatch or Phase 4b handoff"
+else
+  fail "#1305: final-request exhaustion stop wrong (rc=$rc handoff='$(cat "$HANDOFF_LOG" 2>/dev/null)'): $out"
+fi
+
+# Missing/non-executable adapters cannot skip cap authority checks, but the
+# fallback check must not probe or spend CodeRabbit allowance. Below the cap
+# the existing manual infrastructure fallback remains available.
+cat >"$WORK/cap-fallback-cr.sh" <<'EOF'
+#!/usr/bin/env bash
+echo invoked >>"$P4B_TEST_CR_PROBE_LOG"
+exit 3
+EOF
+chmod +x "$WORK/cap-fallback-cr.sh"
+mkdir -p "$WORK/cap-no-adapter" "$WORK/cap-nonexec-adapter"
+printf '#!/usr/bin/env bash\nexit 99\n' >"$WORK/cap-nonexec-adapter/review-via-codex.sh"
+chmod 644 "$WORK/cap-nonexec-adapter/review-via-codex.sh"
+for _case in exhausted pending expired available; do
+  _cfg="$WORK/cap-fallback-$_case.yml"
+  _comments='[]'
+  _adapter_dir="$WORK/cap-no-adapter"
+  case "$_case" in
+    exhausted) cp "$WORK/policy-cap-stop.yml" "$_cfg"; _expected=8 ;;
+    pending)
+      sed 's/max_wait_seconds: 0/max_wait_seconds: 100/' "$WORK/policy-cap-final-wait.yml" >"$_cfg"
+      _comments="$_cap_final"; _expected=6
+      _adapter_dir="$WORK/cap-nonexec-adapter"
+      ;;
+    expired) cp "$WORK/policy-cap-final-wait.yml" "$_cfg"; _comments="$_cap_final"; _expected=8 ;;
+    available) sed 's/max_review_rounds: 0/max_review_rounds: 3/' "$WORK/policy-cap-stop.yml" >"$_cfg"; _expected=4 ;;
+  esac
+  sed 's/enabled: false/enabled: true/' "$_cfg" >"$_cfg.cr"
+  : >"$HANDOFF_LOG"
+  : >"$WORK/cap-fallback-cr.log"
+  rm -rf "$WORK/barrier-state/phase-4b-barrier"
+  set +e
+  out="$(MERGEPATH_REVIEW_POLICY_PATH="$_cfg.cr" P4B_ADAPTER_DIR="$_adapter_dir" \
+    P4B_TEST_COMMENTS_JSON="$_comments" P4B_TEST_LIVE_HEAD="$_p4a_head" \
+    P4B_TEST_COMMIT_DATE='2026-08-01T00:00:00Z' \
+    P4B_CODEX_REVIEW_CHECK="$WORK/stub-cx-notyet.sh" \
+    P4B_CODERABBIT_WAIT="$WORK/cap-fallback-cr.sh" P4B_TEST_CR_PROBE_LOG="$WORK/cap-fallback-cr.log" \
+    P4B_GH_AS_REVIEWER="$WORK/stub-rev-guard.sh" \
+    P4B_HANDOFF="$BIN/fake-handoff" P4B_HANDOFF_LOG="$HANDOFF_LOG" \
+    PATH="$WORK/barrier-bin:$PATH" \
+    bash "$ORCH" 7 --repo owner/repo --author claude --reviewer nathanpayne-codex --head "$_p4a_head" --diff-file "$DIFF" 2>"$WORK/cap-fallback-stderr.log")"; rc=$?
+  set -e
+  if [ "$rc" = "$_expected" ] && [ ! -s "$WORK/cap-fallback-cr.log" ] \
+     && { { [ "$_case" = available ] && [ -s "$HANDOFF_LOG" ]; } \
+          || { [ "$_case" != available ] && [ ! -s "$HANDOFF_LOG" ]; }; }; then
+    pass "#1305: unavailable adapter preserves $_case cap routing without CodeRabbit calls"
+  else
+    fail "#1305: unavailable adapter $_case (rc=$rc expected=$_expected): $out $(cat "$WORK/cap-fallback-stderr.log")"
+  fi
+done
+
 # A pre-side-effect hold must leave NO accounting trace. Evaluate the full
 # barrier once before the adapter, then revalidate only a timeout-derived Codex
 # waiver immediately afterward. A second targeted recheck belongs immediately
@@ -4583,6 +5015,8 @@ n_eval="$(grep -c 'p4b_same_head_barrier ' "$ORCH" || true)"
 n_call="$(grep -c 'run_same_head_barrier "' "$ORCH" || true)"
 _n_timeout_recheck="$(grep -c '^  revalidate_phase4a_timeout_generation ' "$ORCH" || true)"
 _full_barrier_line="$(grep -n 'run_same_head_barrier "pre-adapter"' "$ORCH" | cut -d: -f1)"
+_cap_guard_line="$(grep -n 'run_same_head_barrier "pre-fallback" cap-only' "$ORCH" | cut -d: -f1)"
+_missing_adapter_line="$(grep -n 'fall_back_to_manual "no adapter for reviewer' "$ORCH" | cut -d: -f1)"
 _adapter_line="$(grep -n 'VERDICT_JSON="$(p4b_run_with_timeout ' "$ORCH" | cut -d: -f1)"
 _validate_line="$(grep -n '^if ! p4b_validate_verdict ' "$ORCH" | cut -d: -f1)"
 _post_adapter_line="$(grep -n '^  revalidate_phase4a_timeout_generation post-adapter$' "$ORCH" | cut -d: -f1)"
@@ -4591,7 +5025,8 @@ _first_loop_line="$(grep -n '^[[:space:]]*if p4b_acct_hook_record_loop ' "$ORCH"
 _pre_post_line="$(grep -n '^  revalidate_phase4a_timeout_generation pre-post$' "$ORCH" | cut -d: -f1)"
 _live_head_line="$(grep -n '^  live_head="$(gh_api_scalar --shape sha "live PR head for ' "$ORCH" | tail -1 | cut -d: -f1)"
 _payload_line="$(grep -n '^  payload_file="$(mktemp ' "$ORCH" | cut -d: -f1)"
-if [ "$n_eval" = "1" ] && [ "$n_call" = "1" ] && [ "$_n_timeout_recheck" = "2" ] \
+if [ "$n_eval" = "1" ] && [ "$n_call" = "2" ] && [ "$_n_timeout_recheck" = "2" ] \
+   && [ "$_cap_guard_line" -lt "$_missing_adapter_line" ] \
    && [ "$_full_barrier_line" -lt "$_adapter_line" ] \
    && [ "$_validate_line" -lt "$_post_adapter_line" ] \
    && [ "$_post_adapter_line" -lt "$_issue_line" ] \
@@ -5398,6 +5833,18 @@ chmod +x "$WORK/wp-wrapper.sh"
 
 # Composition: the barrier surfaces the resume outcome and keeps the trigger
 # declined on paused (asking a refusing provider is still forbidden).
+cat >"$WORK/barrier-bin/gh" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = api ] && [ "${2:-}" = repos/owner/repo/pulls/7 ]; then
+  for prev in "$@"; do
+    [ "${want_jq:-false}" = true ] && { printf '{"head":{"sha":"abc123"}}' | jq -r "$prev"; exit; }
+    [ "$prev" = --jq ] && want_jq=true
+  done
+  printf '{"head":{"sha":"abc123"}}\n'; exit
+fi
+printf '[]\n'
+EOF
+chmod +x "$WORK/barrier-bin/gh"
 bad=""
 out="$(_barrier 0 7 '{"head_sha":"abc123","probe":{"observed":"paused"},"review":{"id":771}}')" && rc=0 || rc=$?
 [ "$rc" = 1 ] || bad="$bad paused-rc"
