@@ -3205,6 +3205,69 @@ for SOURCE in \
   fi
 done
 
+# Case 65w1: delimiter lookup work must not grow with unmatched suffixes.
+# Exercise the production partition independently of shell lexing or the
+# wrapped suite. Count character/substr probes rather than clock time, which
+# depends on the runner and concurrent jobs. Stop at a linear work budget so
+# a regression fails promptly instead of stalling the entire suite.
+INDEX_PROBE="$WORKDIR/markdown-index-probe.awk"
+awk '
+  /^    function markdown_spans\(/ { copying = 1 }
+  copying && /^    function offending\(/ { exit }
+  copying {
+    gsub(/substr\(/, "probe_substr(")
+    gsub(/chars\[i\]/, "probe_char(chars, i)")
+    gsub(/chars\[i \+ width\]/, "probe_char(chars, i + width)")
+    gsub(/chars\[before\]/, "probe_char(chars, before)")
+    print
+  }
+' "$CHECK" > "$INDEX_PROBE"
+cat >> "$INDEX_PROBE" <<'AWK'
+function probe_step() {
+  if (++probes > limit) { print "delimiter work exceeds linear budget"; exit 1 }
+}
+function probe_substr(s, start, width) {
+  probe_step()
+  return (width == "" ? substr(s, start) : substr(s, start, width))
+}
+function probe_char(chars, i) { probe_step(); return chars[i] }
+BEGIN {
+  for (runs = 100; runs <= 800; runs *= 2) {
+    s = "Prefix "; ticks = ""
+    for (width = 1; width <= runs; width++) { ticks = ticks "`"; s = s ticks " " }
+    s = s "tail"; probes = 0; limit = 4 * length(s) + 20
+    n = markdown_spans(s, parts, modes)
+    if (n != 1 || parts[1] != s || modes[1] != 1) {
+      print "unmatched widths changed literal partition"; exit 1
+    }
+    print runs " unmatched widths: " probes " probes / " limit " budget"
+  }
+}
+AWK
+if OUT="$(LC_ALL=C awk -f "$INDEX_PROBE" 2>&1)"; then
+  pass "unmatched delimiter widths retain literal source within linear probe budgets"
+else
+  fail "unmatched delimiter-width scaling regression: $OUT"
+fi
+# A missing extraction must not reduce the measurement to an empty helper.
+if [ "$(printf '%s\n' "$OUT" | grep -c 'unmatched widths:' || true)" = 4 ]; then
+  pass "delimiter scaling probe executed all four production sizes"
+else
+  fail "delimiter scaling probe incomplete: $OUT"
+fi
+for PREFIX in '\``literal ` tail' '\\``literal ` tail' '\```literal `` tail' '\\\```literal `` tail'; do
+  run_on_fixture docs/indexed-escape-writer.md "Use $PREFIX; git config user.email leak@example.invalid
+"
+  if [ "$RC" = 1 ]; then pass "indexed escaped/unequal-width delimiters retain literal writer"; else
+    fail "indexed delimiter escaped writer: prefix='$PREFIX' rc=$RC out=$OUT"
+  fi
+  run_on_fixture docs/indexed-escape-scoped.md "Use $PREFIX; git config --global user.email fixture@example.invalid
+"
+  if [ "$RC" = 0 ]; then pass "indexed escaped/unequal-width delimiters retain explicit global scope"; else
+    fail "indexed delimiter rejected scope: prefix='$PREFIX' rc=$RC out=$OUT"
+  fi
+done
+
 # Case 65x: complete literal config words and effective known selectors.
 for CONFIG_WORD in 'c\onfig' 'con"fig"' "'config'"; do
   for REL in tests/literal-config.sh docs/literal-config.md; do

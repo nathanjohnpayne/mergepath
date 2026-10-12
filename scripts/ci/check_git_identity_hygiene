@@ -1946,30 +1946,42 @@ scan_unscoped_identity_writes() {
     # Pair complete backtick runs by equal width in the existing line/
     # logical-command scope. Inner runs of another width are span data.
     # The same partition drives instruction and exemption recognition.
-    function markdown_spans(s, parts, modes,   n, start, i, width, j, run, closing, escapes, before) {
+    function markdown_spans(s, parts, modes,   n, start, i, width, closing, escapes, before, count, r, chars, positions, widths, openers, opener_widths, next_closer, last_width) {
       split("", parts); split("", modes)
-      n = 0; start = 1; i = 1
+      split("", positions); split("", widths); split("", openers)
+      split("", opener_widths); split("", next_closer); split("", last_width)
+      # Index complete source runs once. Closing runs are always literal;
+      # an escaped opener consumes only its first tick, so its remaining
+      # suffix may open a span whose width differs from the complete run.
+      # Materialize characters once: repeated indexed substr calls can
+      # themselves walk each UTF-8 prefix on character-aware awk runtimes.
+      split(s, chars, "")
+      count = 0; i = 1
       while (i <= length(s)) {
-        if (substr(s, i, 1) != "`") { i++; continue }
+        if (chars[i] != "`") { i++; continue }
         width = 1
-        while (substr(s, i + width, 1) == "`") width++
+        while (chars[i + width] == "`") width++
         escapes = 0
-        for (before = i - 1; before > 0 && substr(s, before, 1) == "\\"; before--) escapes++
-        # Outside a span, an odd escape consumes the first tick only.
-        # Inside a span, a backslash never escapes its closing delimiter.
-        if (escapes % 2) { i++; continue }
-        j = i + width; closing = 0
-        while (j <= length(s)) {
-          if (substr(s, j, 1) != "`") { j++; continue }
-          run = 1
-          while (substr(s, j + run, 1) == "`") run++
-          if (run == width) { closing = j; break }
-          j += run
-        }
-        if (!closing) { i += width; continue }
+        for (before = i - 1; before > 0 && chars[before] == "\\"; before--) escapes++
+        positions[++count] = i; widths[count] = width
+        openers[count] = i + escapes % 2
+        opener_widths[count] = width - escapes % 2
+        i += width
+      }
+      # Each candidate looks up the nearest later complete run of its
+      # opening width. Unmatched widths never rescan the paragraph suffix.
+      for (r = count; r > 0; r--) {
+        next_closer[r] = last_width[opener_widths[r]]
+        last_width[widths[r]] = r
+      }
+      n = 0; start = 1
+      for (r = 1; r <= count; r++) {
+        if (positions[r] < start || !opener_widths[r] || !next_closer[r]) continue
+        i = openers[r]; width = opener_widths[r]
+        closing = positions[next_closer[r]]
         parts[++n] = substr(s, start, i - start); modes[n] = 1
         parts[++n] = substr(s, i + width, closing - i - width); modes[n] = 0
-        start = closing + width; i = start
+        start = closing + width
       }
       parts[++n] = substr(s, start); modes[n] = 1
       return n
