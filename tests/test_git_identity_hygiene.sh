@@ -4070,6 +4070,35 @@ fi
 # Actual Git oracles run only in a private fixture repo, never caller cwd.
 LITERAL_ORACLE="$WORKDIR/literal-git-oracle"
 git init -q -b main "$LITERAL_ORACLE"
+literal_identity_write_oracle() {
+  local repo="$1" source="$2" git_cmd="${3:-git}" value value_rc rc ok=1
+  if (cd "$repo" && bash -c "$source"); then :; else
+    rc=$?; ok=0
+    fail "literal Git oracle sample failed: rc=$rc source='$source'"
+  fi
+  if value="$("$git_cmd" -C "$repo" config --local --get user.email 2>/dev/null)"; then
+    value_rc=0
+    if [ "$value" != fixture@example.invalid ]; then
+      ok=0
+      fail "literal Git oracle differed: source='$source' value='$value'"
+    fi
+  else
+    value_rc=$?; ok=0
+    fail "literal Git oracle readback failed: rc=$value_rc source='$source'"
+  fi
+  if "$git_cmd" -C "$repo" config --local --unset-all user.email; then :; else
+    rc=$?
+    # Git returns 5 for an absent key. It is expected only after the read
+    # proved the key missing (exit 1), which already records a failure.
+    if [ "$rc" != 5 ] || [ "$value_rc" != 1 ]; then
+      ok=0
+      fail "literal Git oracle cleanup failed: rc=$rc source='$source'"
+    fi
+  fi
+  if [ "$ok" = 1 ]; then
+    pass "private Git oracle confirms literal config/selector/substitution command writes identity"
+  fi
+}
 for SOURCE in \
   "git -c foo.bar='a;b' config user.email fixture@example.invalid" \
   'g\it config user.email fixture@example.invalid' \
@@ -4078,14 +4107,45 @@ for SOURCE in \
   "git 'config' user.email fixture@example.invalid" \
   'git config --global --no-global user.email fixture@example.invalid' \
   $'git -c foo.bar=$(printf a\nprintf b) config user.email fixture@example.invalid'; do
-  (cd "$LITERAL_ORACLE" && bash -c "$SOURCE")
-  VALUE="$(git -C "$LITERAL_ORACLE" config --local --get user.email)"
-  if [ "$VALUE" = fixture@example.invalid ]; then
-    pass "private Git oracle confirms literal config/selector/substitution command writes identity"
+  literal_identity_write_oracle "$LITERAL_ORACLE" "$SOURCE"
+done
+
+# Failures at every oracle stage are named and do not suppress a later case
+# or the suite summary. The wrapper faults only private fixture operations.
+ORACLE_REAL_GIT="$(command -v git)"
+for CASE in sample-failure missing-value wrong-value readback-failure cleanup-failure; do
+  ORACLE_WRAPPER="$WORKDIR/literal-oracle-$CASE"
+  cat > "$ORACLE_WRAPPER" <<'EOF'
+#!/usr/bin/env bash
+case "$ORACLE_CASE" in
+  readback-failure) if [ "${5:-}" = --get ]; then exit 62; fi ;;
+  cleanup-failure) if [ "${5:-}" = --unset-all ]; then exit 63; fi ;;
+esac
+exec "$ORACLE_REAL_GIT" "$@"
+EOF
+  chmod +x "$ORACLE_WRAPPER"
+  ORACLE_REPO="$WORKDIR/literal-oracle-repo-$CASE"
+  git init -q -b main "$ORACLE_REPO"
+  SOURCE='git config user.email fixture@example.invalid'
+  case "$CASE" in
+    sample-failure) SOURCE+='; exit 61'; EXPECTED='sample failed: rc=61' ;;
+    missing-value) SOURCE=':'; EXPECTED='readback failed: rc=1' ;;
+    wrong-value) SOURCE='git config user.email unexpected@example.invalid'; EXPECTED='differed:' ;;
+    readback-failure) EXPECTED='readback failed: rc=62' ;;
+    cleanup-failure) EXPECTED='cleanup failed: rc=63' ;;
+  esac
+  RESULT="$( {
+    PASS=0; FAIL=0; SKIP=0
+    export ORACLE_CASE="$CASE" ORACLE_REAL_GIT
+    literal_identity_write_oracle "$ORACLE_REPO" "$SOURCE" "$ORACLE_WRAPPER"
+    literal_identity_write_oracle "$ORACLE_REPO" 'git config user.email fixture@example.invalid'
+    echo "COUNTS:$PASS:$FAIL:$SKIP:AFTER"
+  } 2>&1)"
+  if [[ "$RESULT" == *"$EXPECTED"* ]] && [[ "$RESULT" == *'COUNTS:1:1:0:AFTER'* ]]; then
+    pass "literal Git oracle records $CASE and continues to a later case and summary"
   else
-    fail "private Git oracle differed: source='$SOURCE' value='$VALUE'"
+    fail "literal Git oracle failure hidden or aborted: case=$CASE result=$RESULT"
   fi
-  git -C "$LITERAL_ORACLE" config --local --unset-all user.email
 done
 # Version gates only this runtime oracle; static modern-syntax assertions
 # above still run on every toolchain. A supported operation/readback failure
