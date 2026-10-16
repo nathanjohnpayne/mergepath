@@ -14114,7 +14114,7 @@ def _oracle_signal_capsule(path, env, cid):
             fh.write("(version 1)\n(allow default)\n(deny signal)\n")
         argv = [tool, "-f", profile, bash, path]
     else:
-        argv = [tool, "--user", "--map-root-user", "--pid", "--fork", bash, path]
+        argv = [tool, "--user", "--pid", "--fork", bash, path]
     # Actual noninteractive Bash runs this only after entering the capsule.
     # Remove it before the unchanged fixture; no measured stream handshake.
     capsule_env = dict(env, BASH_ENV=bootstrap)
