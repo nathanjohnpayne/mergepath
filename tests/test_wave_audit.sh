@@ -198,6 +198,16 @@ cat > "$FAKE_COMMENTS_GH" <<'FAKE'
 : "${CAPTURE:?}"
 [ "${FAKE_COMMENTS_EXIT:-0}" = 0 ] || exit "$FAKE_COMMENTS_EXIT"
 case "$*" in
+  *"/issues/comments/"*)
+    # #2879: the release record read back. FAKE_READBACK picks a defect.
+    [ -e "$CAPTURE/last-comment" ] || exit 1
+    login="${FAKE_READBACK_LOGIN:-nathanpayne-claude}"
+    issue="https://api.github.com/repos/${FAKE_READBACK_REPO:-owner/consumer}/issues/82"
+    case "${FAKE_READBACK:-good}" in
+      good) jq -Rsc --arg l "$login" --arg i "$issue" '{user:{login:$l},issue_url:$i,body:.}' "$CAPTURE/last-comment" ;;
+      no-quote) jq -nc --arg l "$login" --arg i "$issue" '{user:{login:$l},issue_url:$i,body:"<!-- mergepath-wave-audit-release:v1 {} -->"}' ;;
+      missing) exit 1 ;;
+    esac ;;
   *"/comments"*)
     if [ -e "$CAPTURE/codex-request" ]; then
       # A brace inside ${var:-word} would end the expansion early.
@@ -1533,9 +1543,11 @@ cat > "$FAKE_COMMENT" <<'FAKE'
 printf '%s\n' "$*" >> "$CAPTURE/comment-argv"
 prev=""
 for a in "$@"; do
-  [ "$prev" = --body-file ] && cat "$a" >> "$CAPTURE/comments"
+  if [ "$prev" = --body-file ]; then cat "$a" >> "$CAPTURE/comments"; cp "$a" "$CAPTURE/last-comment"; fi
   prev="$a"
 done
+# FAKE_COMMENT_SILENT: exit 0 but print no URL (a post that cannot be shown).
+[ -z "${FAKE_COMMENT_SILENT:-}" ] || exit 0
 printf 'https://github.com/owner/consumer/pull/82#issuecomment-%s\n' "$(wc -l < "$CAPTURE/comment-argv" | tr -d ' ')"
 FAKE
 chmod +x "$FAKE_COMMENT"
@@ -1613,9 +1625,9 @@ t_terminal() { # attempt M is terminal; later runs neither ask Codex nor dispatc
   FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
   FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
   jq -e '.audit_state == "needs-owner" and .hold.attempt == 2
-    and (.hold.recovery_command == "scripts/wave-audit.sh 82 --repo owner/consumer --owner-release \"<verbatim owner quote>\"")' \
+    and (.hold.recovery_command == "scripts/wave-audit.sh 82 --repo owner/consumer --base '"$HOLD_BASE"' --head-sha '"$HOLD_HEAD"' --owner-release \"<verbatim owner quote>\"")' \
     "$HOLD_OUT" >/dev/null || return 1
-  grep -qF -- '--owner-release "<verbatim owner quote>"' "$HOLD_ERR" || return 1
+  grep -qF -- "--base $HOLD_BASE --head-sha $HOLD_HEAD --owner-release \"<verbatim owner quote>\"" "$HOLD_ERR" || return 1
   grep -qF -- '--owner-release "<verbatim owner quote>"' "$CAPTURE/comments" || return 1
   FAKE_ORCH_EXIT=0 hrun "$POLICY_HOLD" "${hold_args[@]}"
   [ "$HRC" = 12 ] && ! dispatched && ! asked_codex && [ "$(holds_on_origin)" = 2 ] \
@@ -1720,6 +1732,21 @@ _bad_args "combined with --dry-run is refused" --owner-release "$QUOTE" --dry-ru
 _bad_args "combined with --admin-override is refused" --owner-release "$QUOTE" --admin-override "Owner: run it past the tripwire"
 GH_AS_REVIEWER_IDENTITY="" _bad_args "without a reviewer identity to record it is refused" --owner-release "$QUOTE"
 FAKE_COMMENT_EXIT=1 _bad_args "a failed release record leaves the wave held (exit 3, not 13)" --owner-release "$QUOTE"
+# Codex on #2887: a zero exit is not proof the record landed. Each readback
+# defect leaves the wave held. These cases expect the posted body, so they
+# check exit 3 and the absence of a watermark and dispatch.
+bad_readback() { # bad_readback <label>; FAKE_READBACK* via env
+  to_terminal || { fail "#2879: readback: $1 (setup)"; return; }
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  if [ "$HRC" = 3 ] && ! dispatched && ! remote_has_tag "$HOLD_HEAD" && grep -q 'stays held' "$HOLD_ERR"; then
+    pass "#2879: release readback: $1"
+  else fail "#2879: release readback: $1 (rc=$HRC): $(tail -n 1 "$HOLD_ERR")"; fi
+}
+FAKE_COMMENT_SILENT=1 bad_readback "a post that returns no comment URL stays held"
+FAKE_READBACK=missing bad_readback "an unreadable record stays held"
+FAKE_READBACK_LOGIN=someone-else bad_readback "a record by another identity stays held"
+FAKE_READBACK_REPO=owner/other bad_readback "a record on another repository stays held"
+FAKE_READBACK=no-quote bad_readback "a record without the verbatim quote stays held"
 for bad in 'unavailable_policy: maybe' 'hold_max_attempts: 0' 'hold_max_attempts: 11' 'hold_max_attempts: two'; do
   cat "$POLICY_GOOD" > "$WORK/policy-badhold.yml"; printf '  %s\n' "$bad" >> "$WORK/policy-badhold.yml"
   reset_holds
@@ -1750,6 +1777,13 @@ mutant "release writes a watermark" t_release 's/^    exit 13$/    advance_water
 mutant "release runs without a prior hold" t_bad_no_prior_hold 's/\[ "\$HOLDS" -ge 1 \] \\$/true \\/'
 mutant "placeholder brackets accepted" t_bad_brackets "s/\*'<'\*|\*'>'\*) die 3/*'@@never@@'*) die 3/"
 mutant "placeholder wording accepted" t_bad_placeholder_bare "s/\*'verbatim owner quote'\*) die 3/*'@@never@@'*) die 3/"
+t_readback_wrong_author() {
+  to_terminal || return 1
+  FAKE_READBACK_LOGIN=someone-else hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ]
+}
+mutant "release record not read back" t_readback_wrong_author 's/(.user.login \/\/ "") == \$by/true/'
+mutant "recovery command drops the range" t_terminal 's/ --base %s --head-sha %s --owner-release/ --owner-release/'
 mutant "release accepted under fail-open" t_bad_switch_off 's/\[ "\$UNAVAILABLE_POLICY" != hold \]; then/false; then/;s/^elif \[ "\$OWNER_RELEASE_SET" = true \]; then/elif false; then/'
 reset_holds
 

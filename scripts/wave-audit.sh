@@ -983,9 +983,12 @@ hold_count() {
     END { print c + 0 }'
 }
 
-# recovery_command — the exact owner release command for this canary.
+# recovery_command — the exact owner release command for this canary and the
+# held range. The range is pinned: without --base the first audited wave could
+# not resolve one, and a later watermark could pick another (Codex on #2887).
 recovery_command() {
-  printf 'scripts/wave-audit.sh %s --repo %s --owner-release "<verbatim owner quote>"' "$PR" "$REPO"
+  printf 'scripts/wave-audit.sh %s --repo %s --base %s --head-sha %s --owner-release "<verbatim owner quote>"' \
+    "$PR" "$REPO" "$BASE_FULL" "$HEAD_FULL"
 }
 
 # post_canary_record <body-file> — posts through the reviewer wrapper and
@@ -1242,6 +1245,19 @@ if [ "$UNAVAILABLE_POLICY" = hold ] && [ "$DRY_RUN" = false ] && [ "$HISTORICAL"
     } > "$release_body"
     release_url="$(post_canary_record "$release_body")" \
       || die 3 "could not post the owner release record on ${REPO}#${PR} — the wave stays held; do NOT fan out"
+    # A zero exit is not proof the record landed (the wrapper does not read it
+    # back; Codex on #2887). Re-read the comment and require this canary, the
+    # recording identity, the release marker and the verbatim quote.
+    release_comment_id="$(printf '%s' "$release_url" | sed -n 's/.*#issuecomment-\([1-9][0-9]*\)$/\1/p')"
+    [ -n "$release_comment_id" ] \
+      || die 3 "the owner release record on ${REPO}#${PR} returned no comment URL — the wave stays held; do NOT fan out"
+    "$WA_GH" api "repos/$REPO/issues/comments/$release_comment_id" 2>/dev/null \
+      | jq -e --arg repo "$REPO" --arg pr "$PR" --arg by "$release_by" --arg q "$OWNER_RELEASE_QUOTE" '
+          (.user.login // "") == $by
+          and ((.issue_url // "") | endswith("/repos/" + $repo + "/issues/" + $pr))
+          and ((.body // "") | contains("<!-- mergepath-wave-audit-release:v1 "))
+          and ((.body // "") | contains("\n> " + $q + "\n"))' >/dev/null \
+      || die 3 "the owner release record ${release_url} did not read back as posted by ${release_by} on ${REPO}#${PR} with the quote — the wave stays held; do NOT fan out"
     release_json="$(printf '%s' "$release_json" | jq -c --arg url "$release_url" '. + {comment_url:$url}')"
     emit_held_json null released-unaudited \
       "$(jq -nc --argjson holds "$HOLDS" --argjson max "$HOLD_MAX" '{policy:"hold", attempt:$holds, max_attempts:$max}')" \
