@@ -216,6 +216,9 @@ case "$*" in
     else
       printf '%s\n' "${FAKE_CANARY_COMMENTS:-[[]]}"
     fi ;;
+  *"/reviews"*)
+    # #2879: the canary's reviews, read live by the owner release.
+    printf '%s\n' "${FAKE_REVIEWS:-[[]]}" ;;
   *"/timeline"*)
     # head_ref_force_pushed events at FAKE_FORCE_PUSHES (space-separated).
     [ "${FAKE_TIMELINE_EXIT:-0}" = 0 ] || exit "$FAKE_TIMELINE_EXIT"
@@ -1566,14 +1569,31 @@ exit 0
 HOOK
 chmod +x "$REMOTE/hooks/pre-receive"
 
+# The release reads the canary's feedback accounting live. FAKE_ACCT picks the
+# answer; after-post turns unaccounted once a canary record exists.
+FAKE_ACCT_CMD="$WORK/fake-accounting.sh"
+cat > "$FAKE_ACCT_CMD" <<'FAKE'
+#!/usr/bin/env bash
+mode="${FAKE_ACCT:-clear}"
+if [ "$mode" = after-post ]; then
+  if [ -e "${CAPTURE:?}/last-comment" ]; then mode=unaccounted; else mode=clear; fi
+fi
+case "$mode" in
+  clear) printf '{"status":"clear","posted":0,"accounted":0}\n' ;;
+  unaccounted) printf '{"status":"unaccounted","posted":1,"accounted":0}\n'; exit 1 ;;
+  *) exit 2 ;;
+esac
+FAKE
+chmod +x "$FAKE_ACCT_CMD"
+export MERGEPATH_REVIEW_FEEDBACK_ACCOUNTING_CMD="$FAKE_ACCT_CMD"
 HOLD_HEAD="$C3"; HOLD_BASE="$C2"
 QUOTE="Release this wave unaudited; the canary is byte-verified and CI is green."
 reset_holds() {
   local t
-  for t in $(git -C "$REMOTE" tag -l 'wave-audit-hold/*') $(git -C "$REMOTE" tag -l 'wave-audit-block/*') "wave-audit-pass/$HOLD_HEAD"; do
+  for t in $(git -C "$REMOTE" tag -l 'wave-audit-hold/*') $(git -C "$REMOTE" tag -l 'wave-audit-block/*') "wave-audit-pass/$HOLD_HEAD" "wave-audit-pass/$C4"; do
     git -C "$REMOTE" tag -d "$t" >/dev/null 2>&1 || true
   done
-  for t in $(git -C "$CANON" tag -l 'wave-audit-hold/*') $(git -C "$CANON" tag -l 'wave-audit-block/*') "wave-audit-pass/$HOLD_HEAD"; do
+  for t in $(git -C "$CANON" tag -l 'wave-audit-hold/*') $(git -C "$CANON" tag -l 'wave-audit-block/*') "wave-audit-pass/$HOLD_HEAD" "wave-audit-pass/$C4"; do
     git -C "$CANON" tag -d "$t" >/dev/null 2>&1 || true
   done
 }
@@ -1835,6 +1855,82 @@ FAKE_ORCH_EXIT=4 hrun "$POLICY_GOOD" "${fin_args[@]}"
 [ "$HRC" = 4 ] && [ "$(git ls-remote --refs --tags "$REMOTE" "refs/tags/wave-audit-hold/$FIN_HEAD/*" | grep -c . || true)" = 0 ] \
   && pass "#2879: switch off, finalization exit 4 is unchanged" || fail "#2879: switch-off finalization (rc=$HRC)"
 
+# Phase 4b round 2 on #2887: the release reads the canary's live state at
+# its authority boundary, every verdict blocks whatever the exit, a vacuous
+# range cannot reach the watermark, and the record survives its own guards.
+t_live_feedback_before() { # findings posted after the hold: refused, nothing posted
+  to_terminal || return 1
+  FAKE_ACCT=unaccounted hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'unaccounted' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ]
+}
+t_live_feedback_after() { # findings land during the POST: the record is void
+  to_terminal || return 1
+  FAKE_ACCT=after-post hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'is VOID' "$HOLD_ERR" && ! jq -e '.fanout_authorized' "$HOLD_OUT" >/dev/null 2>&1
+}
+t_live_review() { # a standing CHANGES_REQUESTED review refuses; a later approval by that reviewer clears it
+  to_terminal || return 1
+  FAKE_REVIEWS='[[{"id":1,"user":{"login":"nathanpayne-codex"},"state":"CHANGES_REQUESTED","submitted_at":"2026-10-29T12:00:00Z"}]]' \
+    hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'CHANGES_REQUESTED review stands' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ] || return 1
+  FAKE_REVIEWS='[[{"id":1,"user":{"login":"nathanpayne-codex"},"state":"CHANGES_REQUESTED","submitted_at":"2026-10-29T12:00:00Z"},{"id":2,"user":{"login":"nathanpayne-codex"},"state":"APPROVED","submitted_at":"2026-10-29T13:00:00Z"}]]' \
+    hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 13 ]
+}
+t_verdict_exit3() { # exit 3 carrying a CHANGES_REQUESTED verdict blocks for good
+  reset_holds
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
+  FAKE_ORCH_EXIT=3 FAKE_ORCH_JSON=changes hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 3 ] || return 1
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'CHANGES_REQUESTED review was posted' "$HOLD_ERR"
+}
+t_verdict_exit3_finalize() { # the same for historical finalization
+  reset_holds
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 11 ] || return 1
+  FAKE_ORCH_EXIT=3 FAKE_ORCH_JSON=changes hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 3 ] || return 1
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 12 ] || return 1
+  FAKE_READBACK_PR=86 hrun "$POLICY_HOLD" "${fin_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'CHANGES_REQUESTED review was posted' "$HOLD_ERR"
+}
+t_infra_exit3() { # a verdict-less exit 3 after the last hold also blocks until another hold
+  reset_holds
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
+  FAKE_ORCH_EXIT=3 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 3 ] || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'exit 3 stopped this range' "$HOLD_ERR"
+}
+t_empty_scope_release() { # a vacuous range never reaches the watermark through a release
+  reset_holds
+  hrun "$POLICY_HOLD" 82 --repo owner/consumer --base "$C3" --head-sha "$C4" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'nothing is held to release' "$HOLD_ERR" && ! remote_has_tag "$C4" && ! dispatched
+}
+t_codex_quote() { # the reviewer wrapper would refuse it: refused before any write
+  to_terminal || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "Release it; the @Codex review never answered on this canary"
+  [ "$HRC" = 3 ] && grep -q 'must not mention @codex' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ]
+}
+QUOTE_DASHES="Release it now -- do not wait for another --owner-release retry"
+t_lossless_marker() { # the machine record decodes to the verbatim quote
+  local marker
+  to_terminal || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE_DASHES"
+  [ "$HRC" = 13 ] || return 1
+  marker="$(sed -n 's/^<!-- mergepath-wave-audit-release:v1 \(.*\) -->$/\1/p' "$CAPTURE/comments")"
+  case "$marker" in *--*|'') return 1 ;; esac
+  [ "$(printf '%s' "$marker" | jq -r .quote)" = "$QUOTE_DASHES" ] \
+    && jq -e --arg q "$QUOTE_DASHES" '.owner_release.quote == $q' "$HOLD_OUT" >/dev/null
+}
+check_case t_live_feedback_before "release: findings posted after the hold are refused before anything is posted"
+check_case t_live_feedback_after "release: findings landing during the POST void the record and stay held"
+check_case t_live_review "release: a standing CHANGES_REQUESTED review refuses; a later approval clears it"
+check_case t_verdict_exit3 "a CHANGES_REQUESTED verdict carried by exit 3 bars release for good"
+check_case t_verdict_exit3_finalize "the same for historical finalization"
+check_case t_infra_exit3 "a verdict-less exit 3 after the last hold bars release until another hold"
+check_case t_empty_scope_release "release on a vacuous range is refused before the watermark write"
+check_case t_codex_quote "release: a quote mentioning @codex is refused before any write"
+check_case t_lossless_marker "release marker is lossless JSON that decodes to the verbatim quote"
+
 # Mutation checks: each mutant reverts one production line a case pins; the
 # case must FAIL against it. A sed that changes nothing is itself a failure.
 WA_PROD="$WA"
@@ -1865,7 +1961,14 @@ t_readback_wrong_author() {
 }
 mutant "release record not read back" t_readback_wrong_author 's/(.user.login \/\/ "") == \$by/true/'
 mutant "recovery command drops the range" t_terminal 's/ --base %s --head-sha %s%s --owner-release/ --owner-release/'
-mutant "CHANGES_REQUESTED not recorded" t_release_after_reject 's/|| record_block 1$/|| :/'
+mutant "non-hold outcomes not recorded" t_release_after_reject 's/^    1|3|6|7|8|10) record_block "\$orc" ;;$/    1|3|6|7|8|10) : ;;/'
+mutant "verdict carried by exit 3 not recorded" t_verdict_exit3 's/^    record_block 1$/    :/'
+mutant "live feedback not checked before the POST" t_live_feedback_before 's/|| die 3 "--owner-release refused for \${REPO}#\${PR}: \$blocker"/|| :/'
+mutant "live feedback not rechecked after the POST" t_live_feedback_after 's/|| die 3 "--owner-release: \$blocker after/|| : "/'
+mutant "standing CHANGES_REQUESTED review ignored" t_live_review 's/any(.state == "CHANGES_REQUESTED")/any(.state == "@@never@@")/'
+mutant "release reaches the vacuous watermark" t_empty_scope_release 's/^  \[ "\$OWNER_RELEASE_SET" = false \] \\$/  true \\/'
+mutant "@codex quote reaches the wrapper" t_codex_quote "s/grep -q '@codex'/grep -q '@@never@@'/"
+mutant "marker encoding lossy" t_lossless_marker '/mergepath-wave-audit-release:v1 %s/s/u002d/u0020/'
 mutant "block ordering ignored" t_release_after_stop 's/if \[ "\$n" -ge "\$holds" \]; then/if false; then/'
 mutant "requester feedback stop not recorded" t_release_after_requester_stop 's/^      \[ "\$UNAVAILABLE_POLICY" != hold \] || record_block 7$/      :/'
 mutant "approval not checked" t_release_after_approval 's/if \[ -n "\$pass" \]; then printf/if false; then printf/'
