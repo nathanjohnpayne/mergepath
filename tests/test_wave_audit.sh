@@ -1553,6 +1553,8 @@ for a in "$@"; do
   if [ "$prev" = --body-file ]; then cat "$a" >> "$CAPTURE/comments"; cp "$a" "$CAPTURE/last-comment"; fi
   prev="$a"
 done
+# FAKE_RACE_BLOCK_REF: a concurrent audit records this block during the POST.
+[ -z "${FAKE_RACE_BLOCK_REF:-}" ] || git -C "$FAKE_RACE_REMOTE" tag "$FAKE_RACE_BLOCK_REF" "$FAKE_RACE_OBJ"
 # FAKE_COMMENT_SILENT: exit 0 but print no URL (a post that cannot be shown).
 [ -z "${FAKE_COMMENT_SILENT:-}" ] || exit 0
 printf 'https://github.com/owner/consumer/pull/82#issuecomment-%s\n' "$(wc -l < "$CAPTURE/comment-argv" | tr -d ' ')"
@@ -1564,6 +1566,7 @@ cat > "$REMOTE/hooks/pre-receive" <<'HOOK'
 #!/usr/bin/env bash
 while read -r _old _new ref; do
   case "$ref" in refs/tags/wave-audit-hold/*) [ -z "${REJECT_HOLD_PUSH:-}" ] || exit 1 ;; esac
+  case "$ref" in refs/tags/wave-audit-block/*-1) [ -z "${REJECT_PERMANENT_BLOCK:-}" ] || exit 1 ;; esac
 done
 exit 0
 HOOK
@@ -1931,6 +1934,41 @@ check_case t_empty_scope_release "release on a vacuous range is refused before t
 check_case t_codex_quote "release: a quote mentioning @codex is refused before any write"
 check_case t_lossless_marker "release marker is lossless JSON that decodes to the verbatim quote"
 
+# Phase 4b round 3 on #2887: an attempt that records no hold bars release
+# (write-ahead), a block recorded during the POST voids it, and a block
+# whose push failed still vetoes in this checkout.
+t_prestop() {
+  reset_holds
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
+  FAKE_CODEX_REQUEST_EXIT=3 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 3 ] && ! dispatched || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'recorded no outcome' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ] || return 1
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 13 ]
+}
+t_post_race() {
+  to_terminal || return 1
+  FAKE_RACE_REMOTE="$REMOTE" FAKE_RACE_OBJ="$HOLD_HEAD" \
+  FAKE_RACE_BLOCK_REF="wave-audit-block/$HOLD_HEAD/$HOLD_BASE/0-1" \
+    hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'recorded after the release record was posted' "$HOLD_ERR" \
+    && ! jq -e '.fanout_authorized' "$HOLD_OUT" >/dev/null 2>&1
+}
+t_local_block() {
+  reset_holds
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
+  REJECT_PERMANENT_BLOCK=1 FAKE_ORCH_EXIT=3 FAKE_ORCH_JSON=changes hrun "$POLICY_HOLD" "${hold_args[@]}"
+  [ "$HRC" = 3 ] && grep -q 'kept locally' "$HOLD_ERR" || return 1
+  ! git ls-remote --tags "$REMOTE" "refs/tags/wave-audit-block/$HOLD_HEAD/$HOLD_BASE/1-1" | grep -q . || return 1
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'CHANGES_REQUESTED review was posted' "$HOLD_ERR"
+}
+check_case t_prestop "a stop before dispatch (requester failure) bars release until a later hold"
+check_case t_post_race "a block recorded during the release POST voids the release"
+check_case t_local_block "a permanent block whose push failed still vetoes release in this checkout"
+
 # Mutation checks: each mutant reverts one production line a case pins; the
 # case must FAIL against it. A sed that changes nothing is itself a failure.
 WA_PROD="$WA"
@@ -1975,6 +2013,9 @@ mutant "approval not checked" t_release_after_approval 's/if \[ -n "\$pass" \]; 
 mutant "final pair recheck removed" t_release_drift 's/^    revalidate_canary_pair "publishing the owner release"$/    :/'
 mutant "finalization fails open" t_finalize_hold 's/^      \*) record_hold "\$orc" ;;$/      *) : ;;/'
 mutant "finalization recovery drops the flag" t_finalize_hold "s/printf ' --finalize-historical'/printf ''/"
+mutant "no write-ahead before dispatch" t_prestop 's/^  \[ "\$UNAVAILABLE_POLICY" != hold \] || record_block pending$/  :/'
+mutant "blocks not rechecked after the POST" t_post_race 's/|| die 3 "--owner-release: \$blocker, recorded after/|| : "/'
+mutant "local block records ignored" t_local_block 's/^\$local_refs$//'
 mutant "release accepted under fail-open" t_bad_switch_off 's/\[ "\$UNAVAILABLE_POLICY" != hold \]; then/false; then/;s/^elif \[ "\$OWNER_RELEASE_SET" = true \]; then/elif false; then/'
 reset_holds
 

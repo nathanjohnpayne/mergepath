@@ -1007,7 +1007,10 @@ hold_count() {
 # pushes wave-audit-block/<head>/<base>/<holds>-<exit> for every outcome that
 # is neither a hold nor an approval. 1 (a CHANGES_REQUESTED verdict, from any
 # exit) bars release for the range for good; any other bars it until a later
-# hold is recorded.
+# hold is recorded. Before a publishing run asks Codex or dispatches, it
+# writes <holds>-pending ahead (Phase 4b round 3 on #2887): only a hold that
+# run records clears it, so any stop before or after dispatch that records
+# nothing (a requester failure, a failed block push) still bars release.
 BLOCK_REF_PREFIX="refs/tags/wave-audit-block/${HEAD_FULL}/${BASE_FULL}"
 record_block() {
   local orc="$1" n tag note
@@ -1016,36 +1019,47 @@ record_block() {
   git -C "$REPO_DIR" ls-remote --refs --tags origin "refs/tags/$tag" 2>/dev/null | grep -q . && return 0
   note="$(mktemp "${TMPDIR:-/tmp}/wave-audit-block.XXXXXX")"
   TMP_FILES[${#TMP_FILES[@]}]="$note"
-  jq -n --arg repo "$REPO" --argjson pr "$PR" --argjson orc "$orc" --argjson holds "$n" \
-    '{version:1, kind:"wave-audit-block", orchestrator_exit:$orc, holds_before:$holds,
+  jq -n --arg repo "$REPO" --argjson pr "$PR" --arg orc "$orc" --argjson holds "$n" \
+    '{version:1, kind:"wave-audit-block", outcome:$orc, holds_before:$holds,
       canary:{repo:$repo, pr:$pr}}' > "$note"
   GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=tag.gpgsign GIT_CONFIG_VALUE_0=false \
     git -C "$REPO_DIR" tag -a -f "$tag" -F "$note" "$HEAD_FULL" >/dev/null \
     && git -C "$REPO_DIR" push -q origin "refs/tags/$tag" \
-    || die 3 "orchestrator exit $orc blocked ${REPO}#${PR}, but the block record $tag could not be pushed; an owner release could not see it — do NOT fan out, rerun to record it"
+    || die 3 "outcome $orc on ${REPO}#${PR} could not be published as block record $tag (it is kept locally, where this checkout's releases still see it) — do NOT fan out, rerun to record it"
 }
 
 # release_blocker <holds> — prints why this range may not be released, or
 # nothing. Unreadable evidence exits 3.
 release_blocker() {
-  local holds="$1" refs pass name n orc
+  local holds="$1" refs local_refs pass name n orc
   pass="$(git -C "$REPO_DIR" ls-remote --refs --tags origin "refs/tags/${TAG_PREFIX}/${HEAD_FULL}" 2>/dev/null)" \
     || die 3 "could not read the ${TAG_PREFIX} watermark from origin before the owner release"
   if [ -n "$pass" ]; then printf 'the range was audited and approved (watermark %s/%s)' "$TAG_PREFIX" "$HEAD_FULL"; return 0; fi
-  refs="$(git -C "$REPO_DIR" ls-remote --refs --tags origin "${BLOCK_REF_PREFIX}/*" 2>/dev/null)" \
+  refs="$(git -C "$REPO_DIR" ls-remote --refs --tags origin "${BLOCK_REF_PREFIX}/*" 2>/dev/null | cut -f2)" \
     || die 3 "could not list block records from origin before the owner release"
-  while IFS=$'\t' read -r _oid name; do
+  # A block whose push failed exists only here; it still vetoes (Phase 4b
+  # round 3 on #2887).
+  local_refs="$(git -C "$REPO_DIR" for-each-ref --format='%(refname)' "${BLOCK_REF_PREFIX}/" 2>/dev/null)" \
+    || die 3 "could not list local block records before the owner release"
+  while IFS= read -r name; do
     [ -n "$name" ] || continue
     name="${name##*/}"; n="${name%%-*}"; orc="${name#*-}"
-    case "$n:$orc" in *[!0-9:]*|:*|*:) die 3 "malformed block record ${name} for the range" ;; esac
+    case "$orc" in pending) ;; *[!0-9]*|'') die 3 "malformed block record ${name} for the range" ;; esac
+    case "$n" in *[!0-9]*|'') die 3 "malformed block record ${name} for the range" ;; esac
     if [ "$orc" = 1 ]; then
       printf 'a CHANGES_REQUESTED review was posted on this range (fix at the source and re-cut the wave)'; return 0
     fi
     if [ "$n" -ge "$holds" ]; then
-      printf 'orchestrator exit %s stopped this range after its last hold (resolve it; only a later hold makes it releasable)' "$orc"; return 0
+      if [ "$orc" = pending ]; then
+        printf 'an audit attempt after the last hold recorded no outcome (it stopped or is still running; only a later hold makes it releasable)'
+      else
+        printf 'orchestrator exit %s stopped this range after its last hold (resolve it; only a later hold makes it releasable)' "$orc"
+      fi
+      return 0
     fi
   done <<EOF
 $refs
+$local_refs
 EOF
 }
 
@@ -1356,6 +1370,11 @@ if [ "$UNAVAILABLE_POLICY" = hold ] && [ "$DRY_RUN" = false ] && [ -z "$HISTORIC
       || die 3 "the owner release record ${release_url} did not read back as posted by ${release_by} on ${REPO}#${PR} with the quote — the wave stays held; do NOT fan out"
     # The checks before the POST say nothing about the network interval
     # since (Phase 4b on #2887): recheck the live state and the pair last.
+    # A concurrent audit may have recorded a block or approval meanwhile.
+    HOLDS="$(hold_count)" || exit "$?"
+    blocker="$(release_blocker "$HOLDS")" || exit "$?"
+    [ -z "$blocker" ] \
+      || die 3 "--owner-release: $blocker, recorded after the release record was posted — that record ($release_url) is VOID; the wave stays held; do NOT fan out"
     blocker="$(live_release_blocker)" || exit "$?"
     [ -z "$blocker" ] \
       || die 3 "--owner-release: $blocker after the release record was posted — that record ($release_url) is VOID; the wave stays held; do NOT fan out"
@@ -1427,6 +1446,8 @@ if [ "$DRY_RUN" = false ] && [ -z "$HISTORICAL_END" ]; then
   # The requester resolves the live head itself, so the verified pair is
   # rechecked first; the recheck before dispatch below still stands.
   revalidate_canary_pair "requesting the canary Codex review"
+  # #2879: write ahead, so an attempt that records no hold bars a release.
+  [ "$UNAVAILABLE_POLICY" != hold ] || record_block pending
   bind_canary_codex_review
   if [ -n "$WAVE_CODEX_BOUND" ]; then
     orch_args[${#orch_args[@]}]="--wave-codex-request"
