@@ -202,7 +202,7 @@ case "$*" in
     # #2879: the release record read back. FAKE_READBACK picks a defect.
     [ -e "$CAPTURE/last-comment" ] || exit 1
     login="${FAKE_READBACK_LOGIN:-nathanpayne-claude}"
-    issue="https://api.github.com/repos/${FAKE_READBACK_REPO:-owner/consumer}/issues/82"
+    issue="https://api.github.com/repos/${FAKE_READBACK_REPO:-owner/consumer}/issues/${FAKE_READBACK_PR:-82}"
     case "${FAKE_READBACK:-good}" in
       good) jq -Rsc --arg l "$login" --arg i "$issue" '{user:{login:$l},issue_url:$i,body:.}' "$CAPTURE/last-comment" ;;
       no-quote) jq -nc --arg l "$login" --arg i "$issue" '{user:{login:$l},issue_url:$i,body:"<!-- mergepath-wave-audit-release:v1 {} -->"}' ;;
@@ -309,6 +309,10 @@ if [ "$1" = "pr" ]; then
     live_head="${FAKE_CANARY_HEAD_AFTER:-$live_head}"
     live_base="${FAKE_CANARY_BASE_AFTER:-$live_base}"
   fi
+  # #2879: the pair moves once a canary record has been posted.
+  if [ -n "${FAKE_DRIFT_AFTER_COMMENT:-}" ] && [ -e "${CAPTURE:-/nonexistent}/last-comment" ]; then
+    live_head="${FAKE_CANARY_HEAD_AFTER:-$live_head}"
+  fi
   case "$*" in
     *"title,headRefName,headRefOid,baseRefOid"*)
       # meta fetch: title / branch / head oid as tsv. FAKE_TITLE_SHA and
@@ -352,7 +356,7 @@ run_wa_lane() { # run_wa_lane <FAKE_LANE mode> <args...> — lane check ACTIVE, 
   WAVE_AUDIT_CODEX_CHECK="$FAKE_CODEX_CHECK" \
   WAVE_AUDIT_TEST_CANARY_HEAD="${WAVE_AUDIT_TEST_CANARY_HEAD:-cccccccccccccccccccccccccccccccccccccccc}" \
   WAVE_AUDIT_LANE_VERIFIED_OK=0 \
-  MERGEPATH_REVIEW_POLICY_PATH="$POLICY_GOOD" \
+  MERGEPATH_REVIEW_POLICY_PATH="${LANE_POLICY:-$POLICY_GOOD}" \
   CAPTURE="$CAPTURE" \
     bash "$WA" "$@"
 }
@@ -1566,10 +1570,10 @@ HOLD_HEAD="$C3"; HOLD_BASE="$C2"
 QUOTE="Release this wave unaudited; the canary is byte-verified and CI is green."
 reset_holds() {
   local t
-  for t in $(git -C "$REMOTE" tag -l 'wave-audit-hold/*') "wave-audit-pass/$HOLD_HEAD"; do
+  for t in $(git -C "$REMOTE" tag -l 'wave-audit-hold/*') $(git -C "$REMOTE" tag -l 'wave-audit-block/*') "wave-audit-pass/$HOLD_HEAD"; do
     git -C "$REMOTE" tag -d "$t" >/dev/null 2>&1 || true
   done
-  for t in $(git -C "$CANON" tag -l 'wave-audit-hold/*') "wave-audit-pass/$HOLD_HEAD"; do
+  for t in $(git -C "$CANON" tag -l 'wave-audit-hold/*') $(git -C "$CANON" tag -l 'wave-audit-block/*') "wave-audit-pass/$HOLD_HEAD"; do
     git -C "$CANON" tag -d "$t" >/dev/null 2>&1 || true
   done
 }
@@ -1754,6 +1758,83 @@ for bad in 'unavailable_policy: maybe' 'hold_max_attempts: 0' 'hold_max_attempts
   [ "$HRC" = 3 ] && ! dispatched && pass "#2879: invalid '$bad' fails closed" || fail "#2879: invalid '$bad' (rc=$HRC)"
 done
 
+# Phase 4b on #2887: a release answers "no audit could run", never a range
+# whose audit ran and blocked, and it rechecks the pair after its writes.
+t_release_after_reject() { # hold, then CHANGES_REQUESTED: never releasable
+  reset_holds
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
+  FAKE_ORCH_EXIT=1 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 1 ] || return 1
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'CHANGES_REQUESTED' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ] && ! dispatched
+}
+t_release_after_stop() { # hold, then a feedback stop: refused until a later hold
+  reset_holds
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
+  FAKE_ORCH_EXIT=7 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 7 ] || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'exit 7 stopped this range' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ] || return 1
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 13 ]
+}
+t_release_after_requester_stop() { # the requester's own feedback refusal blocks too
+  reset_holds
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
+  FAKE_CODEX_REQUEST_EXIT=6 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 7 ] || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'exit 7 stopped this range' "$HOLD_ERR"
+}
+t_release_after_approval() { # an approved range is never "released unaudited"
+  reset_holds
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
+  FAKE_ORCH_EXIT=0 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 0 ] || return 1
+  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 3 ] && grep -q 'audited and approved' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ]
+}
+lane_release() { # lane_release: lane check ACTIVE, release on the held C2..C3 range
+  HRC=0
+  LANE_POLICY="$POLICY_HOLD" WAVE_AUDIT_COMMENT_CMD="$FAKE_COMMENT" GH_AS_REVIEWER_IDENTITY=nathanpayne-claude \
+  FAKE_TITLE_SHA="$HOLD_HEAD" FAKE_BRANCH_SHA="$HOLD_HEAD" \
+    run_wa_lane good 82 --repo owner/consumer --base "$HOLD_BASE" --head-sha "$HOLD_HEAD" \
+      --owner-release "$QUOTE" > "$HOLD_OUT" 2> "$HOLD_ERR" || HRC=$?
+}
+t_release_drift() {
+  to_terminal || return 1
+  lane_release; [ "$HRC" = 13 ] || return 1    # control: the lane harness releases
+  to_terminal || return 1
+  FAKE_DRIFT_AFTER_COMMENT=1 FAKE_CANARY_HEAD_AFTER=dddddddddddddddddddddddddddddddddddddddd lane_release
+  [ "$HRC" = 3 ] && grep -q 'before publishing the owner release' "$HOLD_ERR" \
+    && ! jq -e '.fanout_authorized' "$HOLD_OUT" >/dev/null 2>&1
+}
+FIN_HEAD="$(git -C "$CANON" commit-tree "$LARGE_HEAD^{tree}" -p "$LARGE_HEAD" -m 'held finalization head (#2879)')"
+FIN_READY=0
+FAKE_ORCH_JSON=clean run_wa "$POLICY_GOOD" reset 86 --repo owner/consumer \
+  --base "$C1" --head-sha "$FIN_HEAD" --historical-end "$FIN_HEAD" >/dev/null 2>&1 || FIN_READY=$?
+[ "$FIN_READY" = 9 ] && pass "#2879: a retained chunk sets up the held finalization case" \
+  || fail "#2879: finalization setup returned $FIN_READY"
+fin_args=(86 --repo owner/consumer --base "$C1" --head-sha "$FIN_HEAD" --finalize-historical)
+t_finalize_hold() { # finalization publishes, so it holds, ends, and releases
+  reset_holds
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 11 ] || return 1
+  git ls-remote --refs --tags "$REMOTE" "refs/tags/wave-audit-hold/$FIN_HEAD/$C1/1" | grep -q . || return 1
+  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 12 ] || return 1
+  jq -e '.hold.recovery_command | contains("--finalize-historical --owner-release")' "$HOLD_OUT" >/dev/null || return 1
+  FAKE_ORCH_EXIT=0 hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 12 ] && ! dispatched || return 1
+  FAKE_READBACK_PR=86 hrun "$POLICY_HOLD" "${fin_args[@]}" --owner-release "$QUOTE"
+  [ "$HRC" = 13 ] && ! dispatched && ! git ls-remote --tags "$REMOTE" "refs/tags/wave-audit-pass/$FIN_HEAD" | grep -q .
+}
+check_case t_release_after_reject "release after a later CHANGES_REQUESTED on the range is refused for good"
+check_case t_release_after_stop "release after a later feedback stop is refused until another hold is recorded"
+check_case t_release_after_requester_stop "the requester's feedback refusal bars release too"
+check_case t_release_after_approval "an approved range is never released as unaudited"
+check_case t_release_drift "pair movement during the release record fails closed before exit 13"
+check_case t_finalize_hold "historical finalization holds, reaches needs-owner and releases"
+reset_holds
+FAKE_ORCH_EXIT=4 hrun "$POLICY_GOOD" "${fin_args[@]}"
+[ "$HRC" = 4 ] && [ "$(git ls-remote --refs --tags "$REMOTE" "refs/tags/wave-audit-hold/$FIN_HEAD/*" | grep -c . || true)" = 0 ] \
+  && pass "#2879: switch off, finalization exit 4 is unchanged" || fail "#2879: switch-off finalization (rc=$HRC)"
+
 # Mutation checks: each mutant reverts one production line a case pins; the
 # case must FAIL against it. A sed that changes nothing is itself a failure.
 WA_PROD="$WA"
@@ -1783,7 +1864,14 @@ t_readback_wrong_author() {
   [ "$HRC" = 3 ]
 }
 mutant "release record not read back" t_readback_wrong_author 's/(.user.login \/\/ "") == \$by/true/'
-mutant "recovery command drops the range" t_terminal 's/ --base %s --head-sha %s --owner-release/ --owner-release/'
+mutant "recovery command drops the range" t_terminal 's/ --base %s --head-sha %s%s --owner-release/ --owner-release/'
+mutant "CHANGES_REQUESTED not recorded" t_release_after_reject 's/|| record_block 1$/|| :/'
+mutant "block ordering ignored" t_release_after_stop 's/if \[ "\$n" -ge "\$holds" \]; then/if false; then/'
+mutant "requester feedback stop not recorded" t_release_after_requester_stop 's/^      \[ "\$UNAVAILABLE_POLICY" != hold \] || record_block 7$/      :/'
+mutant "approval not checked" t_release_after_approval 's/if \[ -n "\$pass" \]; then printf/if false; then printf/'
+mutant "final pair recheck removed" t_release_drift 's/^    revalidate_canary_pair "publishing the owner release"$/    :/'
+mutant "finalization fails open" t_finalize_hold 's/^      \*) record_hold "\$orc" ;;$/      *) : ;;/'
+mutant "finalization recovery drops the flag" t_finalize_hold "s/printf ' --finalize-historical'/printf ''/"
 mutant "release accepted under fail-open" t_bad_switch_off 's/\[ "\$UNAVAILABLE_POLICY" != hold \]; then/false; then/;s/^elif \[ "\$OWNER_RELEASE_SET" = true \]; then/elif false; then/'
 reset_holds
 
