@@ -56,19 +56,17 @@
 #           proceed fail-open on CI + lane; the un-audited range chains into
 #           the NEXT wave audit automatically, because the watermark only
 #           advances on a posted APPROVED (or a scope-empty range). Under
-#           `hold` these exits never reach the caller: see 11-13 (#2879).
+#           `hold` these exits never reach the caller: see 11 and 12 (#2879).
 #   exit 11 held (unavailable_policy: hold). No independent audit happened:
 #           the reviewer was unavailable (exit 4, 5 or an unmapped exit).
 #           A wave-audit-hold/<head>/<base>/<n> tag records attempt n. No
 #           watermark; do NOT fan out. Rerun the same command later.
 #   exit 12 needs-owner (unavailable_policy: hold). Attempt n reached
 #           hold_max_attempts. Terminal: later runs exit 12 without asking
-#           Codex or dispatching a review. Prints the exact --owner-release
-#           command. Do NOT fan out.
-#   exit 13 released-unaudited. The owner released a held wave with
-#           --owner-release. Fan-out is authorized but the wave is
-#           UNAUDITED: no review ran, nothing was approved, and no watermark
-#           is written, so the next wave audit re-covers this range.
+#           Codex or dispatching a review. Do NOT fan out. Recovery is
+#           manual for now: the owner fans the wave out by hand under
+#           break-glass. A scripted owner release is #2900; until it lands
+#           and the owner's demonstration passes, the switch stays off.
 #   exit 3  fail-closed, never fan out on this: usage/config error, a canary
 #           whose head is not lane-verified (#663 P1 — the range-scoped
 #           APPROVED is only sound over a byte-verified mirror), or an
@@ -98,7 +96,6 @@
 #       [--base <sha>] [--head-sha <sha>] [--dry-run]
 #       [--historical-end <sha> | --finalize-historical]
 #       [--admin-override "<owner authorization quote>"]
-#       [--owner-release "<verbatim owner quote>"]
 #   scripts/wave-audit.sh --parse-title-only "<pr title>"   # test/debug hook
 #
 # Config: top-level `propagation_audit:` block in .github/review-policy.yml
@@ -124,21 +121,6 @@
 # `admin-override=true` on the watermark annotation. It never skips the byte
 # budget, the canary byte verification, drift checks or feedback accounting.
 #
-# --owner-release (#2879): the owner's verbatim quote releasing a HELD wave
-# (exit 11 or 12) for fan-out. Only the owner authorizes it, for this wave; an
-# agent may run the command with that quote but never supplies one from a
-# standing authorization. It requires unavailable_policy: hold and at least one
-# hold recorded for this exact range, and it is refused once a later outcome
-# on that range blocks it: a CHANGES_REQUESTED verdict (permanently, whatever
-# the orchestrator's exit), any other non-hold outcome (exit 3, 6, 7, 8, 10)
-# not followed by another hold, or an approval. It
-# runs no review and asks no reviewer,
-# posts a "released unaudited" record on the canary through the reviewer
-# wrapper (GH_AS_REVIEWER_IDENTITY), writes no watermark and exits 13. Quote:
-# one line, 20-2000 characters, no "<" or ">", no "@codex". At its final
-# authority boundary the release also requires the canary's live feedback
-# accounting to be clear and no standing CHANGES_REQUESTED review.
-#
 # Env (tests / manual runs):
 #   WAVE_AUDIT_REPO_DIR       canonical repo to diff/tag (default: this repo)
 #   WAVE_AUDIT_MANIFEST_RELPATH  manifest path relative to the repo root,
@@ -150,11 +132,8 @@
 #                             scripts/codex-review-request.sh)
 #   WAVE_AUDIT_CODEX_CHECK    Codex signal check (default:
 #                             scripts/codex-review-check.sh)
-#   MERGEPATH_REVIEW_FEEDBACK_ACCOUNTING_CMD  feedback accounting the owner
-#                             release runs live on the canary
-#                             (default: scripts/review-feedback-accounting.sh)
-#   WAVE_AUDIT_COMMENT_CMD    wrapper that posts hold and release records on
-#                             the canary (default: scripts/gh-as-reviewer.sh)
+#   WAVE_AUDIT_COMMENT_CMD    wrapper that posts hold records on the canary
+#                             (default: scripts/gh-as-reviewer.sh)
 #   WAVE_AUDIT_GH             gh used for the canary comment and commit reads
 #                             (default: gh)
 #   WAVE_AUDIT_TEST_CANARY_HEAD  canary head when WAVE_AUDIT_LANE_VERIFIED_OK=1
@@ -174,7 +153,6 @@ CODEX_REQUEST="${WAVE_AUDIT_CODEX_REQUEST:-$ROOT/scripts/codex-review-request.sh
 CODEX_CHECK="${WAVE_AUDIT_CODEX_CHECK:-$ROOT/scripts/codex-review-check.sh}"
 WA_GH="${WAVE_AUDIT_GH:-gh}"
 COMMENT_CMD="${WAVE_AUDIT_COMMENT_CMD:-$ROOT/scripts/gh-as-reviewer.sh}"
-ACCOUNTING="${MERGEPATH_REVIEW_FEEDBACK_ACCOUNTING_CMD:-$ROOT/scripts/review-feedback-accounting.sh}"
 TAG_PREFIX="wave-audit-pass"
 PREFIX_TAG_PREFIX="wave-audit-prefix"
 HOLD_TAG_PREFIX="wave-audit-hold"
@@ -357,10 +335,7 @@ bind_canary_codex_review() {
   case "$rc" in
     0) ;;
     5) log "Codex review is not enabled for ${REPO}#${PR}; no request, barrier unbound (#2771)"; return 0 ;;
-    6)
-      # #2879: a feedback stop bars an owner release until a later hold.
-      [ "$UNAVAILABLE_POLICY" != hold ] || record_block 7
-      die 7 "Codex request refused on ${REPO}#${PR}: earlier review feedback is unaccounted — disposition it and rerun the audit (#2771)" ;;
+    6) die 7 "Codex request refused on ${REPO}#${PR}: earlier review feedback is unaccounted — disposition it and rerun the audit (#2771)" ;;
     7) log "Codex request cap is spent on ${REPO}#${PR}; barrier unbound, its cap path decides (#2771)"; return 0 ;;
     *) die 3 "Codex request on canary ${REPO}#${PR} failed (codex-review-request.sh exit $rc) (#2771)" ;;
   esac
@@ -383,7 +358,6 @@ bind_canary_codex_review() {
 PR=""; REPO=""; BASE=""; HEAD_SHA=""; DRY_RUN=false; CAPTURE_INPUT_DIR=""
 HISTORICAL_END=""; FINALIZE_HISTORICAL=false
 ADMIN_OVERRIDE_SET=false; ADMIN_OVERRIDE_QUOTE=""
-OWNER_RELEASE_SET=false; OWNER_RELEASE_QUOTE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo)      REPO="${2:-}"; shift 2 ;;
@@ -398,9 +372,6 @@ while [ $# -gt 0 ]; do
       # --dry-run`), never authorization text: refuse rather than consume it.
       case "${2:-}" in ''|-*) die 3 "--admin-override requires the owner's quoted authorization" ;; esac
       ADMIN_OVERRIDE_SET=true; ADMIN_OVERRIDE_QUOTE="$2"; shift 2 ;;
-    --owner-release)
-      case "${2:-}" in ''|-*) die 3 "--owner-release requires the owner's verbatim quote" ;; esac
-      OWNER_RELEASE_SET=true; OWNER_RELEASE_QUOTE="$2"; shift 2 ;;
     --parse-title-only)
       parse_title "${2:-}" || die 3 "no mergepath@<sha> in title: ${2:-}"
       exit 0 ;;
@@ -431,31 +402,6 @@ if [ "$ADMIN_OVERRIDE_SET" = true ]; then
   esac
   [ "${#ADMIN_OVERRIDE_QUOTE}" -le 500 ] || die 3 "--admin-override quote must be at most 500 characters"
 fi
-# #2879: a release is a one-shot owner decision on a held wave, never a review
-# run, so it combines with no flag that runs or previews one. The quote is
-# checked before any read so a malformed one changes nothing.
-if [ "$OWNER_RELEASE_SET" = true ]; then
-  [ "$DRY_RUN" = false ] || die 3 "--owner-release cannot be combined with --dry-run or --capture-input-dir"
-  [ "$ADMIN_OVERRIDE_SET" = false ] || die 3 "--owner-release cannot be combined with --admin-override"
-  # --finalize-historical publishes, so it holds and releases like an
-  # ordinary wave; a --historical-end chunk only validates a prefix.
-  [ -z "$HISTORICAL_END" ] || die 3 "--owner-release cannot be combined with --historical-end"
-  case "$OWNER_RELEASE_QUOTE" in
-    *$'\n'*|*$'\r'*) die 3 "--owner-release quote must be a single line" ;;
-  esac
-  OWNER_RELEASE_QUOTE="$(printf '%s' "$OWNER_RELEASE_QUOTE" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  { [ "${#OWNER_RELEASE_QUOTE}" -ge 20 ] && [ "${#OWNER_RELEASE_QUOTE}" -le 2000 ]; } \
-    || die 3 "--owner-release quote must be 20 to 2000 characters (the owner's own words, verbatim)"
-  case "$OWNER_RELEASE_QUOTE" in
-    *'<'*|*'>'*) die 3 "--owner-release quote must not contain '<' or '>' (is it still the placeholder?)" ;;
-    *'verbatim owner quote'*) die 3 "--owner-release quote is still the placeholder text" ;;
-  esac
-  # The reviewer wrapper refuses prose carrying the reserved Codex review
-  # command, in any case or markup, so such a record could never be posted.
-  if printf '%s' "$OWNER_RELEASE_QUOTE" | tr '[:upper:]' '[:lower:]' | grep -q '@codex'; then
-    die 3 "--owner-release quote must not mention @codex: the reviewer wrapper refuses that reserved command in prose (paraphrase it, e.g. 'the Codex request')"
-  fi
-fi
 
 # --- config (fail-closed validation) ----------------------------------------
 EFFORT="$(audit_field effort)"; EFFORT="${EFFORT:-high}"
@@ -483,9 +429,6 @@ if [ "$UNAVAILABLE_POLICY" = hold ]; then
   HOLD_MAX="$(audit_field hold_max_attempts)"; HOLD_MAX="${HOLD_MAX:-3}"
   case "$HOLD_MAX" in ''|*[!0-9]*) die 3 "invalid propagation_audit.hold_max_attempts '$HOLD_MAX'" ;; esac
   { [ "$HOLD_MAX" -ge 1 ] && [ "$HOLD_MAX" -le 10 ]; } || die 3 "propagation_audit.hold_max_attempts out of range [1,10]: $HOLD_MAX"
-fi
-if [ "$OWNER_RELEASE_SET" = true ] && [ "$UNAVAILABLE_POLICY" != hold ]; then
-  die 3 "--owner-release needs propagation_audit.unavailable_policy: hold; under fail-open nothing is held"
 fi
 EXCLUDES="$(audit_list scope_exclude_prefixes)"
 [ -n "$EXCLUDES" ] || EXCLUDES="$(printf 'tests/\ndocs/')"
@@ -994,8 +937,8 @@ emit_json() { # emit_json <orch_exit_or_null> <tagged> <skipped_reason_or_null>
 #   wave-audit-hold/<head>/<base>/<n>
 # on origin: only hub writers can create one, every checkout counts the same
 # set, and counting records never compares clocks. The count decides only when
-# retrying stops; it grants nothing. A canary comment makes each hold and any
-# release visible on the PR; the tag is the state.
+# retrying stops; it grants nothing. A canary comment makes each hold visible
+# on the PR; the tag is the state.
 HOLD_REF_PREFIX="refs/tags/${HOLD_TAG_PREFIX}/${HEAD_FULL}/${BASE_FULL}"
 
 # hold_count — holds recorded on origin for this exact range. A failed read
@@ -1009,95 +952,10 @@ hold_count() {
     END { print c + 0 }'
 }
 
-# A release answers "no audit could run". It must not answer a range whose
-# audit did run and blocked (Phase 4b on #2887). record_block <orch-exit>
-# pushes wave-audit-block/<head>/<base>/<holds>-<exit> for every outcome that
-# is neither a hold nor an approval. 1 (a CHANGES_REQUESTED verdict, from any
-# exit) bars release for the range for good; any other bars it until a later
-# hold is recorded. Before a publishing run asks Codex or dispatches, it
-# writes <holds>-pending ahead (Phase 4b round 3 on #2887): only a hold that
-# run records clears it, so any stop before or after dispatch that records
-# nothing (a requester failure, a failed block push) still bars release.
-BLOCK_REF_PREFIX="refs/tags/wave-audit-block/${HEAD_FULL}/${BASE_FULL}"
-record_block() {
-  local orc="$1" n tag note
-  n="$(hold_count)" || exit "$?"
-  tag="${BLOCK_REF_PREFIX#refs/tags/}/${n}-${orc}"
-  git -C "$REPO_DIR" ls-remote --refs --tags origin "refs/tags/$tag" 2>/dev/null | grep -q . && return 0
-  note="$(mktemp "${TMPDIR:-/tmp}/wave-audit-block.XXXXXX")"
-  TMP_FILES[${#TMP_FILES[@]}]="$note"
-  jq -n --arg repo "$REPO" --argjson pr "$PR" --arg orc "$orc" --argjson holds "$n" \
-    '{version:1, kind:"wave-audit-block", outcome:$orc, holds_before:$holds,
-      canary:{repo:$repo, pr:$pr}}' > "$note"
-  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=tag.gpgsign GIT_CONFIG_VALUE_0=false \
-    git -C "$REPO_DIR" tag -a -f "$tag" -F "$note" "$HEAD_FULL" >/dev/null \
-    && git -C "$REPO_DIR" push -q origin "refs/tags/$tag" \
-    || die 3 "outcome $orc on ${REPO}#${PR} could not be published as block record $tag (it is kept locally, where this checkout's releases still see it) — do NOT fan out, rerun to record it"
-}
-
-# release_blocker <holds> — prints why this range may not be released, or
-# nothing. Unreadable evidence exits 3.
-release_blocker() {
-  local holds="$1" refs local_refs pass name n orc
-  pass="$(git -C "$REPO_DIR" ls-remote --refs --tags origin "refs/tags/${TAG_PREFIX}/${HEAD_FULL}" 2>/dev/null)" \
-    || die 3 "could not read the ${TAG_PREFIX} watermark from origin before the owner release"
-  if [ -n "$pass" ]; then printf 'the range was audited and approved (watermark %s/%s)' "$TAG_PREFIX" "$HEAD_FULL"; return 0; fi
-  refs="$(git -C "$REPO_DIR" ls-remote --refs --tags origin "${BLOCK_REF_PREFIX}/*" 2>/dev/null | cut -f2)" \
-    || die 3 "could not list block records from origin before the owner release"
-  # A block whose push failed exists only here; it still vetoes (Phase 4b
-  # round 3 on #2887).
-  local_refs="$(git -C "$REPO_DIR" for-each-ref --format='%(refname)' "${BLOCK_REF_PREFIX}/" 2>/dev/null)" \
-    || die 3 "could not list local block records before the owner release"
-  while IFS= read -r name; do
-    [ -n "$name" ] || continue
-    name="${name##*/}"; n="${name%%-*}"; orc="${name#*-}"
-    case "$orc" in pending) ;; *[!0-9]*|'') die 3 "malformed block record ${name} for the range" ;; esac
-    case "$n" in *[!0-9]*|'') die 3 "malformed block record ${name} for the range" ;; esac
-    if [ "$orc" = 1 ]; then
-      printf 'a CHANGES_REQUESTED review was posted on this range (fix at the source and re-cut the wave)'; return 0
-    fi
-    if [ "$n" -ge "$holds" ]; then
-      if [ "$orc" = pending ]; then
-        printf 'an audit attempt after the last hold recorded no outcome (it stopped or is still running; only a later hold makes it releasable)'
-      else
-        printf 'orchestrator exit %s stopped this range after its last hold (resolve it; only a later hold makes it releasable)' "$orc"
-      fi
-      return 0
-    fi
-  done <<EOF
-$refs
-$local_refs
-EOF
-}
-
-# live_release_blocker — the canary's live state at the release boundary
-# (Phase 4b on #2887): findings posted after the last hold create no block
-# tag. Prints why the release must not proceed, or nothing. Unreadable
-# evidence exits 3.
-live_release_blocker() {
-  local acct reviews
-  acct="$("$ACCOUNTING" "$PR" "$REPO" 2>/dev/null)" \
-    || { printf 'review feedback on the canary is unaccounted or unreadable (%s)' "$(printf '%s' "$acct" | jq -r '.status // "unreadable"' 2>/dev/null || printf unreadable)"; return 0; }
-  printf '%s' "$acct" | jq -e '.status == "clear"' >/dev/null 2>&1 \
-    || { printf 'review feedback on the canary is not clear'; return 0; }
-  reviews="$("$WA_GH" api --paginate --slurp "repos/$REPO/pulls/$PR/reviews" 2>/dev/null \
-    | jq -ce 'if type == "array" then (add // []) else error("shape") end' 2>/dev/null)" \
-    || die 3 "could not read the reviews on ${REPO}#${PR} before the owner release"
-  if printf '%s' "$reviews" | jq -e '
-    [ .[] | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED") ]
-    | group_by(.user.login) | map(max_by(.submitted_at, .id)) | any(.state == "CHANGES_REQUESTED")' >/dev/null 2>&1; then
-    printf 'a CHANGES_REQUESTED review stands on the canary'
-  fi
-  return 0
-}
-
-# recovery_command — the exact owner release command for this canary and the
-# held range. The range is pinned: without --base the first audited wave could
-# not resolve one, and a later watermark could pick another (Codex on #2887).
-recovery_command() {
-  printf 'scripts/wave-audit.sh %s --repo %s --base %s --head-sha %s%s --owner-release "<verbatim owner quote>"' \
-    "$PR" "$REPO" "$BASE_FULL" "$HEAD_FULL" "$([ "$FINALIZE_HISTORICAL" = true ] && printf ' --finalize-historical')"
-}
+# needs-owner recovery is manual until #2900 lands: no release command exists,
+# so none is printed.
+MANUAL_RECOVERY="No scripted recovery exists yet: the owner fans this wave out by hand under break-glass, recording it in the wave tracker. A scripted owner release is tracked in %s"
+recovery_text() { printf "$MANUAL_RECOVERY" "https://github.com/nathanjohnpayne/mergepath/issues/2900"; }
 
 # post_canary_record <body-file> — posts through the reviewer wrapper and
 # prints the comment URL. Returns non-zero on failure; callers decide.
@@ -1109,19 +967,16 @@ post_canary_record() {
 # hold_json <state> <attempt> <reason-json> <comment-url> — the hold object.
 hold_json() {
   jq -nc --arg state "$1" --argjson attempt "$2" --argjson max "$HOLD_MAX" \
-    --argjson why "$3" --arg url "$4" --arg cmd "$(recovery_command)" \
+    --argjson why "$3" --arg url "$4" --arg recovery "$(recovery_text)" \
     '$why + {policy:"hold", attempt:$attempt, max_attempts:$max,
       hold_comment_url:(if $url == "" then null else $url end),
-      recovery_command:(if $state == "needs-owner" then $cmd else null end)}'
+      recovery:(if $state == "needs-owner" then {mode:"manual", detail:$recovery} else null end)}'
 }
 
-# emit_held_json <orch-exit> <state> <hold-json> [<owner-release-json>]
+# emit_held_json <orch-exit> <state> <hold-json>
 emit_held_json() {
   emit_json "$1" false null | jq --arg state "$2" --argjson hold "$3" \
-    --argjson release "${4:-null}" '
-    . + {audit_state:$state, audited:false,
-         fanout_authorized:($state == "released-unaudited"), hold:$hold}
-      + (if $release == null then {} else {owner_release:$release} end)'
+    '. + {audit_state:$state, audited:false, fanout_authorized:false, hold:$hold}'
 }
 
 # orchestrator_hold_reason <orch-exit> — the reason the orchestrator gave, as
@@ -1174,7 +1029,7 @@ record_hold() {
     printf -- '- Reason: %s\n' "$(printf '%s' "$why" | jq -r '.reason' | tr -d '<>')"
     printf -- '- Codex evidence: `%s`\n' "$(printf '%s' "$why" | jq -r '.codex_evidence // "none"' | tr -d '<>`')"
     if [ "$state" = needs-owner ]; then
-      printf '\nRetries are exhausted. Only the owner can release this wave, unaudited:\n\n```\n%s\n```\n' "$(recovery_command)"
+      printf '\nRetries are exhausted. %s\n' "$(recovery_text)"
     else
       printf '\nRerun the same `scripts/wave-audit.sh` command later.\n'
     fi
@@ -1185,8 +1040,7 @@ record_hold() {
   emit_held_json "$orc" "$state" "$(hold_json "$state" "$n" "$why" "$url")"
   if [ "$state" = needs-owner ]; then
     log "reviewer unavailable (orchestrator exit $orc) — wave HELD, attempt $n of $HOLD_MAX: needs owner. No independent audit was performed; no watermark; do NOT fan out."
-    log "Only the owner can release this wave, unaudited, with their own words:"
-    log "  $(recovery_command)"
+    log "$(recovery_text)"
   else
     log "reviewer unavailable (orchestrator exit $orc) — wave HELD, attempt $n of $HOLD_MAX. No independent audit was performed; no watermark; do NOT fan out. Rerun the same command later."
   fi
@@ -1310,10 +1164,6 @@ if [ -n "$CAPTURE_INPUT_DIR" ]; then
 fi
 
 if [ "$BYTES" -eq 0 ] && [ "$HISTORICAL" = false ]; then
-  # #2879: a vacuous range has nothing held; a release never reaches the
-  # watermark write below (Phase 4b on #2887).
-  [ "$OWNER_RELEASE_SET" = false ] \
-    || die 3 "--owner-release: ${BASE_FULL}..${HEAD_FULL} has no in-scope changes, so nothing is held to release"
   # Only excluded-prefix (or no) content changed in the range: vacuously
   # clean. Advance the watermark so the next audit does not re-walk it.
   log "no in-scope changes — audit passes vacuously"
@@ -1326,83 +1176,18 @@ if [ "$BYTES" -eq 0 ] && [ "$HISTORICAL" = false ]; then
   exit 0
 fi
 
-# --- held waves: terminal state and owner release (#2879) ---------------------
-# Only a run that could publish consults or changes the hold. A needs-owner
-# range never asks Codex or dispatches a review again: that is the bound.
+# --- held waves: terminal state (#2879) ---------------------------------------
+# Only a run that could publish consults the hold. A needs-owner range never
+# asks Codex or dispatches a review again: that is the bound.
 if [ "$UNAVAILABLE_POLICY" = hold ] && [ "$DRY_RUN" = false ] && [ -z "$HISTORICAL_END" ]; then
   HOLDS="$(hold_count)" || exit "$?"
-  if [ "$OWNER_RELEASE_SET" = true ]; then
-    [ "$HOLDS" -ge 1 ] \
-      || die 3 "--owner-release: no hold is recorded for ${BASE_FULL}..${HEAD_FULL}; there is nothing to release (an audit must be attempted first)"
-    blocker="$(release_blocker "$HOLDS")" || exit "$?"
-    [ -z "$blocker" ] || die 3 "--owner-release refused for ${BASE_FULL}..${HEAD_FULL}: $blocker"
-    blocker="$(live_release_blocker)" || exit "$?"
-    [ -z "$blocker" ] || die 3 "--owner-release refused for ${REPO}#${PR}: $blocker"
-    revalidate_canary_pair "recording the owner release"
-    release_body="$(mktemp "${TMPDIR:-/tmp}/wave-audit-release.XXXXXX")"
-    TMP_FILES[${#TMP_FILES[@]}]="$release_body"
-    last_hold="$(git -C "$REPO_DIR" ls-remote --refs --tags origin "${HOLD_REF_PREFIX}/${HOLDS}" 2>/dev/null | cut -f2)"
-    release_by="${GH_AS_REVIEWER_IDENTITY:-}"
-    [ -n "$release_by" ] || die 3 "--owner-release posts its record through the reviewer wrapper: set GH_AS_REVIEWER_IDENTITY"
-    authorized_by="$(top_field author_identity)"; authorized_by="${authorized_by:-nathanjohnpayne}"
-    release_json="$(jq -nc --arg q "$OWNER_RELEASE_QUOTE" --arg by "$authorized_by" --arg rel "$release_by" \
-      --arg head "${pr_head:-}" --argjson holds "$HOLDS" --arg ref "$last_hold" \
-      '{quote:$q, authorized_by:$by, released_by:$rel, released_at_canary_head:$head,
-        holds_recorded:$holds, last_hold:(if $ref == "" then null else ($ref | sub("^refs/tags/"; "")) end)}')"
-    {
-      printf '## Wave audit not performed: released unaudited by owner\n\n'
-      printf 'This wave was **held** because no independent Phase 4b audit could run. The owner released it for fan-out **without an audit**. Nothing was reviewed or approved, and no watermark was written, so the next wave audit re-covers this range.\n\n'
-      printf -- '- Range: `%s..%s`\n' "$BASE_FULL" "$HEAD_FULL"
-      printf -- '- Holds recorded: %s\n' "$HOLDS"
-      printf -- '- Authorized by: @%s\n' "$authorized_by"
-      printf -- '- Recorded by: %s\n\n' "$release_by"
-      printf 'Owner authorization, verbatim:\n\n> %s\n' "$OWNER_RELEASE_QUOTE"
-      # Every "-" becomes \u002d: lossless JSON that cannot close the comment.
-      printf '\n<!-- mergepath-wave-audit-release:v1 %s -->\n' "$(printf '%s' "$release_json" | sed 's/-/\\u002d/g')"
-    } > "$release_body"
-    release_url="$(post_canary_record "$release_body")" \
-      || die 3 "could not post the owner release record on ${REPO}#${PR} — the wave stays held; do NOT fan out"
-    # A zero exit is not proof the record landed (the wrapper does not read it
-    # back; Codex on #2887). Re-read the comment and require this canary, the
-    # recording identity, the release marker and the verbatim quote.
-    release_comment_id="$(printf '%s' "$release_url" | sed -n 's/.*#issuecomment-\([1-9][0-9]*\)$/\1/p')"
-    [ -n "$release_comment_id" ] \
-      || die 3 "the owner release record on ${REPO}#${PR} returned no comment URL — the wave stays held; do NOT fan out"
-    "$WA_GH" api "repos/$REPO/issues/comments/$release_comment_id" 2>/dev/null \
-      | jq -e --arg repo "$REPO" --arg pr "$PR" --arg by "$release_by" --arg q "$OWNER_RELEASE_QUOTE" '
-          (.user.login // "") == $by
-          and ((.issue_url // "") | endswith("/repos/" + $repo + "/issues/" + $pr))
-          and ((.body // "") | contains("<!-- mergepath-wave-audit-release:v1 "))
-          and ((.body // "") | contains("\n> " + $q + "\n"))' >/dev/null \
-      || die 3 "the owner release record ${release_url} did not read back as posted by ${release_by} on ${REPO}#${PR} with the quote — the wave stays held; do NOT fan out"
-    # The checks before the POST say nothing about the network interval
-    # since (Phase 4b on #2887): recheck the live state and the pair last.
-    # A concurrent audit may have recorded a block or approval meanwhile.
-    HOLDS="$(hold_count)" || exit "$?"
-    blocker="$(release_blocker "$HOLDS")" || exit "$?"
-    [ -z "$blocker" ] \
-      || die 3 "--owner-release: $blocker, recorded after the release record was posted — that record ($release_url) is VOID; the wave stays held; do NOT fan out"
-    blocker="$(live_release_blocker)" || exit "$?"
-    [ -z "$blocker" ] \
-      || die 3 "--owner-release: $blocker after the release record was posted — that record ($release_url) is VOID; the wave stays held; do NOT fan out"
-    revalidate_canary_pair "publishing the owner release"
-    release_json="$(printf '%s' "$release_json" | jq -c --arg url "$release_url" '. + {comment_url:$url}')"
-    emit_held_json null released-unaudited \
-      "$(jq -nc --argjson holds "$HOLDS" --argjson max "$HOLD_MAX" '{policy:"hold", attempt:$holds, max_attempts:$max}')" \
-      "$release_json"
-    log "owner released ${REPO}#${PR} UNAUDITED — no review ran and nothing was approved; no watermark. Fan-out may proceed; the next wave audit re-covers ${BASE_FULL}..${HEAD_FULL}"
-    exit 13
-  fi
   if [ "$HOLDS" -ge "$HOLD_MAX" ]; then
     emit_held_json null needs-owner "$(hold_json needs-owner "$HOLDS" \
       '{"orchestrator_exit":null,"reason":"hold attempts exhausted","codex_evidence":null,"codex_binding":null,"barrier_escalation":null,"retry_after":null}' "")"
     log "wave HELD: ${HOLDS} of ${HOLD_MAX} attempts recorded for ${BASE_FULL}..${HEAD_FULL} — needs owner. No review was dispatched; no watermark; do NOT fan out."
-    log "Only the owner can release this wave, unaudited, with their own words:"
-    log "  $(recovery_command)"
+    log "$(recovery_text)"
     exit 12
   fi
-elif [ "$OWNER_RELEASE_SET" = true ]; then
-  die 3 "--owner-release applies only to a publishing run on a held wave"
 fi
 
 # --- dispatch the scoped review ----------------------------------------------
@@ -1453,8 +1238,6 @@ if [ "$DRY_RUN" = false ] && [ -z "$HISTORICAL_END" ]; then
   # The requester resolves the live head itself, so the verified pair is
   # rechecked first; the recheck before dispatch below still stands.
   revalidate_canary_pair "requesting the canary Codex review"
-  # #2879: write ahead, so an attempt that records no hold bars a release.
-  [ "$UNAVAILABLE_POLICY" != hold ] || record_block pending
   bind_canary_codex_review
   if [ -n "$WAVE_CODEX_BOUND" ]; then
     orch_args[${#orch_args[@]}]="--wave-codex-request"
@@ -1534,22 +1317,6 @@ else
   orch_override="$(jq -sc 'map(select(type == "object" and has("admin_overridden"))) | last
     | if . == null then empty else {admin_overridden, admin_override_quote} end' "$ORCH_OUTPUT" 2>/dev/null || true)"
   [ -z "$orch_override" ] || WAVE_ADMIN_OVERRIDE="$orch_override"
-fi
-
-# #2879: under hold, a publishing run records every outcome that is neither
-# a hold nor an approval, for ordinary waves and finalization alike, so no
-# earlier hold can answer it. A CHANGES_REQUESTED verdict anywhere in the
-# orchestrator output blocks for good whatever the exit: exit 3 after a
-# failed review POST still carries it (Phase 4b on #2887).
-if [ "$UNAVAILABLE_POLICY" = hold ] && [ "$DRY_RUN" = false ] && [ -z "$HISTORICAL_END" ]; then
-  if jq -se 'any(.[]; type == "object" and
-       (((.validated_verdict.verdict // .verdict // "") | tostring) == "CHANGES_REQUESTED"))' \
-       "$ORCH_OUTPUT" >/dev/null 2>&1; then
-    record_block 1
-  fi
-  case "$orc" in
-    1|3|6|7|8|10) record_block "$orc" ;;
-  esac
 fi
 
 if [ "$FINALIZE_HISTORICAL" = true ] && [ "$orc" -ne 0 ]; then

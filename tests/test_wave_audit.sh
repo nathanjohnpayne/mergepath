@@ -198,16 +198,6 @@ cat > "$FAKE_COMMENTS_GH" <<'FAKE'
 : "${CAPTURE:?}"
 [ "${FAKE_COMMENTS_EXIT:-0}" = 0 ] || exit "$FAKE_COMMENTS_EXIT"
 case "$*" in
-  *"/issues/comments/"*)
-    # #2879: the release record read back. FAKE_READBACK picks a defect.
-    [ -e "$CAPTURE/last-comment" ] || exit 1
-    login="${FAKE_READBACK_LOGIN:-nathanpayne-claude}"
-    issue="https://api.github.com/repos/${FAKE_READBACK_REPO:-owner/consumer}/issues/${FAKE_READBACK_PR:-82}"
-    case "${FAKE_READBACK:-good}" in
-      good) jq -Rsc --arg l "$login" --arg i "$issue" '{user:{login:$l},issue_url:$i,body:.}' "$CAPTURE/last-comment" ;;
-      no-quote) jq -nc --arg l "$login" --arg i "$issue" '{user:{login:$l},issue_url:$i,body:"<!-- mergepath-wave-audit-release:v1 {} -->"}' ;;
-      missing) exit 1 ;;
-    esac ;;
   *"/comments"*)
     if [ -e "$CAPTURE/codex-request" ]; then
       # A brace inside ${var:-word} would end the expansion early.
@@ -216,9 +206,6 @@ case "$*" in
     else
       printf '%s\n' "${FAKE_CANARY_COMMENTS:-[[]]}"
     fi ;;
-  *"/reviews"*)
-    # #2879: the canary's reviews, read live by the owner release.
-    printf '%s\n' "${FAKE_REVIEWS:-[[]]}" ;;
   *"/timeline"*)
     # head_ref_force_pushed events at FAKE_FORCE_PUSHES (space-separated).
     [ "${FAKE_TIMELINE_EXIT:-0}" = 0 ] || exit "$FAKE_TIMELINE_EXIT"
@@ -312,10 +299,6 @@ if [ "$1" = "pr" ]; then
     live_head="${FAKE_CANARY_HEAD_AFTER:-$live_head}"
     live_base="${FAKE_CANARY_BASE_AFTER:-$live_base}"
   fi
-  # #2879: the pair moves once a canary record has been posted.
-  if [ -n "${FAKE_DRIFT_AFTER_COMMENT:-}" ] && [ -e "${CAPTURE:-/nonexistent}/last-comment" ]; then
-    live_head="${FAKE_CANARY_HEAD_AFTER:-$live_head}"
-  fi
   case "$*" in
     *"title,headRefName,headRefOid,baseRefOid"*)
       # meta fetch: title / branch / head oid as tsv. FAKE_TITLE_SHA and
@@ -359,7 +342,7 @@ run_wa_lane() { # run_wa_lane <FAKE_LANE mode> <args...> — lane check ACTIVE, 
   WAVE_AUDIT_CODEX_CHECK="$FAKE_CODEX_CHECK" \
   WAVE_AUDIT_TEST_CANARY_HEAD="${WAVE_AUDIT_TEST_CANARY_HEAD:-cccccccccccccccccccccccccccccccccccccccc}" \
   WAVE_AUDIT_LANE_VERIFIED_OK=0 \
-  MERGEPATH_REVIEW_POLICY_PATH="${LANE_POLICY:-$POLICY_GOOD}" \
+  MERGEPATH_REVIEW_POLICY_PATH="$POLICY_GOOD" \
   CAPTURE="$CAPTURE" \
     bash "$WA" "$@"
 }
@@ -1550,13 +1533,9 @@ cat > "$FAKE_COMMENT" <<'FAKE'
 printf '%s\n' "$*" >> "$CAPTURE/comment-argv"
 prev=""
 for a in "$@"; do
-  if [ "$prev" = --body-file ]; then cat "$a" >> "$CAPTURE/comments"; cp "$a" "$CAPTURE/last-comment"; fi
+  [ "$prev" = --body-file ] && cat "$a" >> "$CAPTURE/comments"
   prev="$a"
 done
-# FAKE_RACE_BLOCK_REF: a concurrent audit records this block during the POST.
-[ -z "${FAKE_RACE_BLOCK_REF:-}" ] || git -C "$FAKE_RACE_REMOTE" tag "$FAKE_RACE_BLOCK_REF" "$FAKE_RACE_OBJ"
-# FAKE_COMMENT_SILENT: exit 0 but print no URL (a post that cannot be shown).
-[ -z "${FAKE_COMMENT_SILENT:-}" ] || exit 0
 printf 'https://github.com/owner/consumer/pull/82#issuecomment-%s\n' "$(wc -l < "$CAPTURE/comment-argv" | tr -d ' ')"
 FAKE
 chmod +x "$FAKE_COMMENT"
@@ -1566,37 +1545,18 @@ cat > "$REMOTE/hooks/pre-receive" <<'HOOK'
 #!/usr/bin/env bash
 while read -r _old _new ref; do
   case "$ref" in refs/tags/wave-audit-hold/*) [ -z "${REJECT_HOLD_PUSH:-}" ] || exit 1 ;; esac
-  case "$ref" in refs/tags/wave-audit-block/*-1) [ -z "${REJECT_PERMANENT_BLOCK:-}" ] || exit 1 ;; esac
 done
 exit 0
 HOOK
 chmod +x "$REMOTE/hooks/pre-receive"
 
-# The release reads the canary's feedback accounting live. FAKE_ACCT picks the
-# answer; after-post turns unaccounted once a canary record exists.
-FAKE_ACCT_CMD="$WORK/fake-accounting.sh"
-cat > "$FAKE_ACCT_CMD" <<'FAKE'
-#!/usr/bin/env bash
-mode="${FAKE_ACCT:-clear}"
-if [ "$mode" = after-post ]; then
-  if [ -e "${CAPTURE:?}/last-comment" ]; then mode=unaccounted; else mode=clear; fi
-fi
-case "$mode" in
-  clear) printf '{"status":"clear","posted":0,"accounted":0}\n' ;;
-  unaccounted) printf '{"status":"unaccounted","posted":1,"accounted":0}\n'; exit 1 ;;
-  *) exit 2 ;;
-esac
-FAKE
-chmod +x "$FAKE_ACCT_CMD"
-export MERGEPATH_REVIEW_FEEDBACK_ACCOUNTING_CMD="$FAKE_ACCT_CMD"
 HOLD_HEAD="$C3"; HOLD_BASE="$C2"
-QUOTE="Release this wave unaudited; the canary is byte-verified and CI is green."
 reset_holds() {
   local t
-  for t in $(git -C "$REMOTE" tag -l 'wave-audit-hold/*') $(git -C "$REMOTE" tag -l 'wave-audit-block/*') "wave-audit-pass/$HOLD_HEAD" "wave-audit-pass/$C4"; do
+  for t in $(git -C "$REMOTE" tag -l 'wave-audit-hold/*') "wave-audit-pass/$HOLD_HEAD"; do
     git -C "$REMOTE" tag -d "$t" >/dev/null 2>&1 || true
   done
-  for t in $(git -C "$CANON" tag -l 'wave-audit-hold/*') $(git -C "$CANON" tag -l 'wave-audit-block/*') "wave-audit-pass/$HOLD_HEAD" "wave-audit-pass/$C4"; do
+  for t in $(git -C "$CANON" tag -l 'wave-audit-hold/*') "wave-audit-pass/$HOLD_HEAD"; do
     git -C "$CANON" tag -d "$t" >/dev/null 2>&1 || true
   done
 }
@@ -1604,7 +1564,7 @@ holds_on_origin() { git ls-remote --refs --tags "$REMOTE" "refs/tags/wave-audit-
 HOLD_OUT="$WORK/hold.out"; HOLD_ERR="$WORK/hold.err"
 hrun() { # hrun <policy> <args...>; rc in HRC. Runs the script at $WA.
   HRC=0
-  WAVE_AUDIT_COMMENT_CMD="$FAKE_COMMENT" GH_AS_REVIEWER_IDENTITY="${GH_AS_REVIEWER_IDENTITY-nathanpayne-claude}" \
+  WAVE_AUDIT_COMMENT_CMD="$FAKE_COMMENT" GH_AS_REVIEWER_IDENTITY=nathanpayne-claude \
     run_wa "$1" reset "${@:2}" > "$HOLD_OUT" 2> "$HOLD_ERR" || HRC=$?
 }
 hold_args=(82 --repo owner/consumer --base "$HOLD_BASE" --head-sha "$HOLD_HEAD")
@@ -1623,6 +1583,16 @@ t_switch_off_explicit() {
   FAKE_ORCH_EXIT=4 hrun "$POLICY_OFF_EXPLICIT" "${hold_args[@]}"
   [ "$HRC" = 4 ] && [ "$(holds_on_origin)" = 0 ] && ! jq -e 'has("hold")' "$HOLD_OUT" >/dev/null
 }
+t_off_ignores_keys() { # switch off is inert: neither key can fail a run
+  local bad
+  for bad in 'hold_max_attempts: 0' 'hold_max_attempts: two' 'unavailable_policy: maybe'; do
+    cat "$POLICY_GOOD" > "$WORK/policy-offbad.yml"; printf '  %s\n' "$bad" >> "$WORK/policy-offbad.yml"
+    reset_holds
+    FAKE_ORCH_EXIT=4 hrun "$WORK/policy-offbad.yml" "${hold_args[@]}"
+    [ "$HRC" = 4 ] && dispatched && [ "$(holds_on_origin)" = 0 ] && grep -q 'the wave may proceed on CI + lane' "$HOLD_ERR" || return 1
+  done
+  grep -q "is not hold; treating it as fail-open" "$HOLD_ERR"
+}
 t_clean() { # switch on, reviewer available: unchanged approval plus audit_state
   reset_holds
   FAKE_ORCH_EXIT=0 hrun "$POLICY_HOLD" "${hold_args[@]}"
@@ -1636,7 +1606,7 @@ t_hold_then_clear() {
   [ "$(holds_on_origin)" = 1 ] && ! remote_has_tag "$HOLD_HEAD" || return 1
   jq -e '.audit_state == "held" and .audited == false and .fanout_authorized == false
     and .watermark_advanced == false and .hold.attempt == 1 and .hold.max_attempts == 2
-    and .hold.orchestrator_exit == 4 and .hold.recovery_command == null
+    and .hold.orchestrator_exit == 4 and .hold.recovery == null
     and .hold.codex_evidence == "wave-request-other-request-after-bound"
     and .hold.codex_binding.request == "9001"
     and .hold.codex_binding.requests == [9001,9002]
@@ -1647,65 +1617,36 @@ t_hold_then_clear() {
   FAKE_ORCH_EXIT=0 hrun "$POLICY_HOLD" "${hold_args[@]}"
   [ "$HRC" = 0 ] && remote_has_tag "$HOLD_HEAD" && jq -e '.audit_state == "approved"' "$HOLD_OUT" >/dev/null
 }
-t_terminal() { # attempt M is terminal; later runs neither ask Codex nor dispatch
+t_terminal() { # attempt M is terminal with manual recovery; later runs neither ask Codex nor dispatch
   reset_holds
   FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
   FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
-  jq -e '.audit_state == "needs-owner" and .hold.attempt == 2
-    and (.hold.recovery_command == "scripts/wave-audit.sh 82 --repo owner/consumer --base '"$HOLD_BASE"' --head-sha '"$HOLD_HEAD"' --owner-release \"<verbatim owner quote>\"")' \
-    "$HOLD_OUT" >/dev/null || return 1
-  grep -qF -- "--base $HOLD_BASE --head-sha $HOLD_HEAD --owner-release \"<verbatim owner quote>\"" "$HOLD_ERR" || return 1
-  grep -qF -- '--owner-release "<verbatim owner quote>"' "$CAPTURE/comments" || return 1
+  jq -e '.audit_state == "needs-owner" and .hold.attempt == 2 and .hold.recovery.mode == "manual"
+    and (.hold.recovery.detail | contains("break-glass") and contains("issues/2900"))' "$HOLD_OUT" >/dev/null || return 1
+  grep -q 'break-glass' "$HOLD_ERR" && grep -q 'issues/2900' "$CAPTURE/comments" || return 1
+  ! grep -q -- '--owner-release' "$HOLD_ERR" "$CAPTURE/comments" "$HOLD_OUT" || return 1
   FAKE_ORCH_EXIT=0 hrun "$POLICY_HOLD" "${hold_args[@]}"
   [ "$HRC" = 12 ] && ! dispatched && ! asked_codex && [ "$(holds_on_origin)" = 2 ] \
-    && ! remote_has_tag "$HOLD_HEAD" && grep -qF -- '--owner-release' "$HOLD_ERR"
+    && ! remote_has_tag "$HOLD_HEAD" && grep -q 'break-glass' "$HOLD_ERR"
 }
-to_terminal() {
+t_lossless_hold_marker() { # the hold record decodes to the reason the orchestrator gave
+  local marker
   reset_holds
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"
-  [ "$HRC" = 12 ]
+  FAKE_ORCH_EXIT=4 FAKE_ORCH_JSON=unavailable hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
+  marker="$(sed -n 's/^<!-- mergepath-wave-audit-hold:v1 \(.*\) -->$/\1/p' "$CAPTURE/comments")"
+  case "$marker" in *--*|'') return 1 ;; esac
+  printf '%s' "$marker" | jq -e '.codex_evidence == "wave-request-other-request-after-bound" and .kind == "wave-audit-hold"' >/dev/null
 }
-t_release() {
-  to_terminal || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "  $QUOTE  "
-  [ "$HRC" = 13 ] && ! dispatched && ! asked_codex && ! remote_has_tag "$HOLD_HEAD" || return 1
-  jq -e --arg q "$QUOTE" '.audit_state == "released-unaudited" and .audited == false
-    and .fanout_authorized == true and .watermark_advanced == false
-    and .owner_release.quote == $q and .owner_release.authorized_by == "nathanjohnpayne"
-    and .owner_release.released_by == "nathanpayne-claude" and .owner_release.holds_recorded == 2
-    and (.owner_release.comment_url | test("issuecomment"))' "$HOLD_OUT" >/dev/null || return 1
-  grep -qF "> $QUOTE" "$CAPTURE/comments" && grep -q 'released unaudited by owner' "$CAPTURE/comments" \
-    && grep -q 'mergepath-wave-audit-release:v1' "$CAPTURE/comments" || return 1
-  # A release after one hold needs no exhausted budget, and leaves the next
-  # audit's base where it was: the range is re-covered later, not forgiven.
-  reset_holds
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 13 ] && ! remote_has_tag "$HOLD_HEAD"
-}
-bad_release() { # bad_release <setup: terminal|none> <policy> <args...>
-  local setup="$1" policy="$2"; shift 2
-  if [ "$setup" = terminal ]; then to_terminal || return 1; else reset_holds; fi
-  hrun "$policy" "$@"
-  [ "$HRC" = 3 ] && [ ! -e "$CAPTURE/comments" ] && ! dispatched && ! remote_has_tag "$HOLD_HEAD"
-}
-t_bad_placeholder() { bad_release terminal "$POLICY_HOLD" "${hold_args[@]}" --owner-release "<verbatim owner quote>"; }
-t_bad_brackets() { bad_release terminal "$POLICY_HOLD" "${hold_args[@]}" --owner-release "<paste the owner's own words in here>"; }
-t_bad_placeholder_bare() { bad_release terminal "$POLICY_HOLD" "${hold_args[@]}" --owner-release "please use the verbatim owner quote here"; }
-t_bad_short() { bad_release terminal "$POLICY_HOLD" "${hold_args[@]}" --owner-release "ok release it"; }
-t_bad_no_prior_hold() { bad_release none "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"; }
-t_bad_switch_off() { bad_release terminal "$POLICY_GOOD" "${hold_args[@]}" --owner-release "$QUOTE"; }
-
 check_case() { # check_case <fn> <label>
   if "$1"; then pass "#2879: $2"; else fail "#2879: $2 (rc=$HRC): $(tail -n 2 "$HOLD_ERR" 2>/dev/null)"; fi
 }
 check_case t_switch_off "switch off (default): exit 4 still fails open, unchanged, with no hold"
 check_case t_switch_off_explicit "switch off (explicit fail-open): exit 4 unchanged"
+check_case t_off_ignores_keys "switch off: invalid hold keys or an unknown policy value never fail the run"
 check_case t_clean "switch on, clean canary: approval and watermark as before, audit_state approved"
 check_case t_hold_then_clear "exit 4 holds (attempt 1, binding evidence carried, no watermark), then a clean rerun approves"
-check_case t_terminal "attempt M is needs-owner with the exact recovery command; later runs never ask Codex or dispatch"
-check_case t_release "owner release: exit 13 unaudited, verbatim quote on the canary, no review and no watermark"
+check_case t_terminal "attempt M is needs-owner with manual recovery and no release command; later runs never ask Codex or dispatch"
+check_case t_lossless_hold_marker "the hold record is lossless JSON in the canary comment"
 
 for orc in 5 2; do
   reset_holds
@@ -1736,44 +1677,11 @@ git -C "$CANON" remote set-url origin "$REMOTE"
 [ "$HRC" = 3 ] && ! dispatched \
   && pass "#2879: an unreadable hold count fails closed before any review" \
   || fail "#2879: unreadable hold count (rc=$HRC)"
-
-check_case t_bad_placeholder "release: the placeholder quote is refused"
-check_case t_bad_brackets "release: a bracketed placeholder is refused"
-check_case t_bad_placeholder_bare "release: placeholder wording without brackets is refused"
-check_case t_bad_short "release: a quote under 20 characters is refused"
-check_case t_bad_no_prior_hold "release: no recorded hold for the range is refused"
-check_case t_bad_switch_off "release: refused under fail-open (nothing is held)"
-_bad_args() { # _bad_args <label> <args...>: terminal state, then a malformed release
-  local label="$1"; shift
-  if bad_release terminal "$POLICY_HOLD" "${hold_args[@]}" "$@"; then pass "#2879: release: $label"
-  else fail "#2879: release: $label (rc=$HRC): $(tail -n 1 "$HOLD_ERR")"; fi
-}
-_bad_args "a missing quote is refused" --owner-release
-_bad_args "an empty quote is refused" --owner-release ""
-_bad_args "a whitespace-only quote is refused" --owner-release "                         "
-_bad_args "an option in place of the quote is refused" --owner-release --dry-run
-_bad_args "a multi-line quote is refused" --owner-release "$(printf 'line one of the owner quote\nline two of it')"
-_bad_args "a quote carrying a comment marker is refused" --owner-release "release it now -->  please, owner"
-_bad_args "a quote over 2000 characters is refused" --owner-release "$(printf 'x%.0s' $(seq 1 2001))"
-_bad_args "combined with --dry-run is refused" --owner-release "$QUOTE" --dry-run
-_bad_args "combined with --admin-override is refused" --owner-release "$QUOTE" --admin-override "Owner: run it past the tripwire"
-GH_AS_REVIEWER_IDENTITY="" _bad_args "without a reviewer identity to record it is refused" --owner-release "$QUOTE"
-FAKE_COMMENT_EXIT=1 _bad_args "a failed release record leaves the wave held (exit 3, not 13)" --owner-release "$QUOTE"
-# Codex on #2887: a zero exit is not proof the record landed. Each readback
-# defect leaves the wave held. These cases expect the posted body, so they
-# check exit 3 and the absence of a watermark and dispatch.
-bad_readback() { # bad_readback <label>; FAKE_READBACK* via env
-  to_terminal || { fail "#2879: readback: $1 (setup)"; return; }
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  if [ "$HRC" = 3 ] && ! dispatched && ! remote_has_tag "$HOLD_HEAD" && grep -q 'stays held' "$HOLD_ERR"; then
-    pass "#2879: release readback: $1"
-  else fail "#2879: release readback: $1 (rc=$HRC): $(tail -n 1 "$HOLD_ERR")"; fi
-}
-FAKE_COMMENT_SILENT=1 bad_readback "a post that returns no comment URL stays held"
-FAKE_READBACK=missing bad_readback "an unreadable record stays held"
-FAKE_READBACK_LOGIN=someone-else bad_readback "a record by another identity stays held"
-FAKE_READBACK_REPO=owner/other bad_readback "a record on another repository stays held"
-FAKE_READBACK=no-quote bad_readback "a record without the verbatim quote stays held"
+reset_holds
+hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "Release this wave unaudited, owner here."
+[ "$HRC" = 3 ] && grep -q 'unknown flag: --owner-release' "$HOLD_ERR" && ! dispatched \
+  && pass "#2879: --owner-release is not a flag yet (#2900); it is refused before any work" \
+  || fail "#2879: --owner-release was not refused (rc=$HRC)"
 # Under hold, an invalid hold_max_attempts fails closed.
 for bad in 'hold_max_attempts: 0' 'hold_max_attempts: 11' 'hold_max_attempts: two'; do
   cat "$POLICY_GOOD" > "$WORK/policy-badhold.yml"
@@ -1782,68 +1690,8 @@ for bad in 'hold_max_attempts: 0' 'hold_max_attempts: 11' 'hold_max_attempts: tw
   FAKE_ORCH_EXIT=0 hrun "$WORK/policy-badhold.yml" "${hold_args[@]}"
   [ "$HRC" = 3 ] && ! dispatched && pass "#2879: under hold, invalid '$bad' fails closed" || fail "#2879: under hold, invalid '$bad' (rc=$HRC)"
 done
-# Switch off is inert: neither key can fail a run (owner, on #2887).
-t_off_ignores_keys() {
-  local bad
-  for bad in 'hold_max_attempts: 0' 'hold_max_attempts: two' 'unavailable_policy: maybe'; do
-    cat "$POLICY_GOOD" > "$WORK/policy-offbad.yml"; printf '  %s\n' "$bad" >> "$WORK/policy-offbad.yml"
-    reset_holds
-    FAKE_ORCH_EXIT=4 hrun "$WORK/policy-offbad.yml" "${hold_args[@]}"
-    [ "$HRC" = 4 ] && dispatched && [ "$(holds_on_origin)" = 0 ] && grep -q 'the wave may proceed on CI + lane' "$HOLD_ERR" || return 1
-  done
-  grep -q "is not hold; treating it as fail-open" "$HOLD_ERR"
-}
-check_case t_off_ignores_keys "switch off: invalid hold keys or an unknown policy value never fail the run"
 
-# Phase 4b on #2887: a release answers "no audit could run", never a range
-# whose audit ran and blocked, and it rechecks the pair after its writes.
-t_release_after_reject() { # hold, then CHANGES_REQUESTED: never releasable
-  reset_holds
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
-  FAKE_ORCH_EXIT=1 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 1 ] || return 1
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'CHANGES_REQUESTED' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ] && ! dispatched
-}
-t_release_after_stop() { # hold, then a feedback stop: refused until a later hold
-  reset_holds
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
-  FAKE_ORCH_EXIT=7 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 7 ] || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'exit 7 stopped this range' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ] || return 1
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 13 ]
-}
-t_release_after_requester_stop() { # the requester's own feedback refusal blocks too
-  reset_holds
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
-  FAKE_CODEX_REQUEST_EXIT=6 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 7 ] || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'exit 7 stopped this range' "$HOLD_ERR"
-}
-t_release_after_approval() { # an approved range is never "released unaudited"
-  reset_holds
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
-  FAKE_ORCH_EXIT=0 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 0 ] || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'audited and approved' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ]
-}
-lane_release() { # lane_release: lane check ACTIVE, release on the held C2..C3 range
-  HRC=0
-  LANE_POLICY="$POLICY_HOLD" WAVE_AUDIT_COMMENT_CMD="$FAKE_COMMENT" GH_AS_REVIEWER_IDENTITY=nathanpayne-claude \
-  FAKE_TITLE_SHA="$HOLD_HEAD" FAKE_BRANCH_SHA="$HOLD_HEAD" \
-    run_wa_lane good 82 --repo owner/consumer --base "$HOLD_BASE" --head-sha "$HOLD_HEAD" \
-      --owner-release "$QUOTE" > "$HOLD_OUT" 2> "$HOLD_ERR" || HRC=$?
-}
-t_release_drift() {
-  to_terminal || return 1
-  lane_release; [ "$HRC" = 13 ] || return 1    # control: the lane harness releases
-  to_terminal || return 1
-  FAKE_DRIFT_AFTER_COMMENT=1 FAKE_CANARY_HEAD_AFTER=dddddddddddddddddddddddddddddddddddddddd lane_release
-  [ "$HRC" = 3 ] && grep -q 'before publishing the owner release' "$HOLD_ERR" \
-    && ! jq -e '.fanout_authorized' "$HOLD_OUT" >/dev/null 2>&1
-}
+# Historical finalization publishes, so it holds and ends the same way.
 FIN_HEAD="$(git -C "$CANON" commit-tree "$LARGE_HEAD^{tree}" -p "$LARGE_HEAD" -m 'held finalization head (#2879)')"
 FIN_READY=0
 FAKE_ORCH_JSON=clean run_wa "$POLICY_GOOD" reset 86 --repo owner/consumer \
@@ -1851,137 +1699,19 @@ FAKE_ORCH_JSON=clean run_wa "$POLICY_GOOD" reset 86 --repo owner/consumer \
 [ "$FIN_READY" = 9 ] && pass "#2879: a retained chunk sets up the held finalization case" \
   || fail "#2879: finalization setup returned $FIN_READY"
 fin_args=(86 --repo owner/consumer --base "$C1" --head-sha "$FIN_HEAD" --finalize-historical)
-t_finalize_hold() { # finalization publishes, so it holds, ends, and releases
+t_finalize_hold() {
   reset_holds
   FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 11 ] || return 1
   git ls-remote --refs --tags "$REMOTE" "refs/tags/wave-audit-hold/$FIN_HEAD/$C1/1" | grep -q . || return 1
   FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 12 ] || return 1
-  jq -e '.hold.recovery_command | contains("--finalize-historical --owner-release")' "$HOLD_OUT" >/dev/null || return 1
-  FAKE_ORCH_EXIT=0 hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 12 ] && ! dispatched || return 1
-  FAKE_READBACK_PR=86 hrun "$POLICY_HOLD" "${fin_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 13 ] && ! dispatched && ! git ls-remote --tags "$REMOTE" "refs/tags/wave-audit-pass/$FIN_HEAD" | grep -q .
+  FAKE_ORCH_EXIT=0 hrun "$POLICY_HOLD" "${fin_args[@]}"
+  [ "$HRC" = 12 ] && ! dispatched && ! git ls-remote --tags "$REMOTE" "refs/tags/wave-audit-pass/$FIN_HEAD" | grep -q .
 }
-check_case t_release_after_reject "release after a later CHANGES_REQUESTED on the range is refused for good"
-check_case t_release_after_stop "release after a later feedback stop is refused until another hold is recorded"
-check_case t_release_after_requester_stop "the requester's feedback refusal bars release too"
-check_case t_release_after_approval "an approved range is never released as unaudited"
-check_case t_release_drift "pair movement during the release record fails closed before exit 13"
-check_case t_finalize_hold "historical finalization holds, reaches needs-owner and releases"
+check_case t_finalize_hold "historical finalization holds and reaches needs-owner"
 reset_holds
 FAKE_ORCH_EXIT=4 hrun "$POLICY_GOOD" "${fin_args[@]}"
 [ "$HRC" = 4 ] && [ "$(git ls-remote --refs --tags "$REMOTE" "refs/tags/wave-audit-hold/$FIN_HEAD/*" | grep -c . || true)" = 0 ] \
   && pass "#2879: switch off, finalization exit 4 is unchanged" || fail "#2879: switch-off finalization (rc=$HRC)"
-
-# Phase 4b round 2 on #2887: the release reads the canary's live state at
-# its authority boundary, every verdict blocks whatever the exit, a vacuous
-# range cannot reach the watermark, and the record survives its own guards.
-t_live_feedback_before() { # findings posted after the hold: refused, nothing posted
-  to_terminal || return 1
-  FAKE_ACCT=unaccounted hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'unaccounted' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ]
-}
-t_live_feedback_after() { # findings land during the POST: the record is void
-  to_terminal || return 1
-  FAKE_ACCT=after-post hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'is VOID' "$HOLD_ERR" && ! jq -e '.fanout_authorized' "$HOLD_OUT" >/dev/null 2>&1
-}
-t_live_review() { # a standing CHANGES_REQUESTED review refuses; a later approval by that reviewer clears it
-  to_terminal || return 1
-  FAKE_REVIEWS='[[{"id":1,"user":{"login":"nathanpayne-codex"},"state":"CHANGES_REQUESTED","submitted_at":"2026-10-29T12:00:00Z"}]]' \
-    hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'CHANGES_REQUESTED review stands' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ] || return 1
-  FAKE_REVIEWS='[[{"id":1,"user":{"login":"nathanpayne-codex"},"state":"CHANGES_REQUESTED","submitted_at":"2026-10-29T12:00:00Z"},{"id":2,"user":{"login":"nathanpayne-codex"},"state":"APPROVED","submitted_at":"2026-10-29T13:00:00Z"}]]' \
-    hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 13 ]
-}
-t_verdict_exit3() { # exit 3 carrying a CHANGES_REQUESTED verdict blocks for good
-  reset_holds
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
-  FAKE_ORCH_EXIT=3 FAKE_ORCH_JSON=changes hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 3 ] || return 1
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'CHANGES_REQUESTED review was posted' "$HOLD_ERR"
-}
-t_verdict_exit3_finalize() { # the same for historical finalization
-  reset_holds
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 11 ] || return 1
-  FAKE_ORCH_EXIT=3 FAKE_ORCH_JSON=changes hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 3 ] || return 1
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${fin_args[@]}"; [ "$HRC" = 12 ] || return 1
-  FAKE_READBACK_PR=86 hrun "$POLICY_HOLD" "${fin_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'CHANGES_REQUESTED review was posted' "$HOLD_ERR"
-}
-t_infra_exit3() { # a verdict-less exit 3 after the last hold also blocks until another hold
-  reset_holds
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
-  FAKE_ORCH_EXIT=3 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 3 ] || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'exit 3 stopped this range' "$HOLD_ERR"
-}
-t_empty_scope_release() { # a vacuous range never reaches the watermark through a release
-  reset_holds
-  hrun "$POLICY_HOLD" 82 --repo owner/consumer --base "$C3" --head-sha "$C4" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'nothing is held to release' "$HOLD_ERR" && ! remote_has_tag "$C4" && ! dispatched
-}
-t_codex_quote() { # the reviewer wrapper would refuse it: refused before any write
-  to_terminal || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "Release it; the @Codex review never answered on this canary"
-  [ "$HRC" = 3 ] && grep -q 'must not mention @codex' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ]
-}
-QUOTE_DASHES="Release it now -- do not wait for another --owner-release retry"
-t_lossless_marker() { # the machine record decodes to the verbatim quote
-  local marker
-  to_terminal || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE_DASHES"
-  [ "$HRC" = 13 ] || return 1
-  marker="$(sed -n 's/^<!-- mergepath-wave-audit-release:v1 \(.*\) -->$/\1/p' "$CAPTURE/comments")"
-  case "$marker" in *--*|'') return 1 ;; esac
-  [ "$(printf '%s' "$marker" | jq -r .quote)" = "$QUOTE_DASHES" ] \
-    && jq -e --arg q "$QUOTE_DASHES" '.owner_release.quote == $q' "$HOLD_OUT" >/dev/null
-}
-check_case t_live_feedback_before "release: findings posted after the hold are refused before anything is posted"
-check_case t_live_feedback_after "release: findings landing during the POST void the record and stay held"
-check_case t_live_review "release: a standing CHANGES_REQUESTED review refuses; a later approval clears it"
-check_case t_verdict_exit3 "a CHANGES_REQUESTED verdict carried by exit 3 bars release for good"
-check_case t_verdict_exit3_finalize "the same for historical finalization"
-check_case t_infra_exit3 "a verdict-less exit 3 after the last hold bars release until another hold"
-check_case t_empty_scope_release "release on a vacuous range is refused before the watermark write"
-check_case t_codex_quote "release: a quote mentioning @codex is refused before any write"
-check_case t_lossless_marker "release marker is lossless JSON that decodes to the verbatim quote"
-
-# Phase 4b round 3 on #2887: an attempt that records no hold bars release
-# (write-ahead), a block recorded during the POST voids it, and a block
-# whose push failed still vetoes in this checkout.
-t_prestop() {
-  reset_holds
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
-  FAKE_CODEX_REQUEST_EXIT=3 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 3 ] && ! dispatched || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'recorded no outcome' "$HOLD_ERR" && [ ! -e "$CAPTURE/comments" ] || return 1
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 13 ]
-}
-t_post_race() {
-  to_terminal || return 1
-  FAKE_RACE_REMOTE="$REMOTE" FAKE_RACE_OBJ="$HOLD_HEAD" \
-  FAKE_RACE_BLOCK_REF="wave-audit-block/$HOLD_HEAD/$HOLD_BASE/0-1" \
-    hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'recorded after the release record was posted' "$HOLD_ERR" \
-    && ! jq -e '.fanout_authorized' "$HOLD_OUT" >/dev/null 2>&1
-}
-t_local_block() {
-  reset_holds
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 11 ] || return 1
-  REJECT_PERMANENT_BLOCK=1 FAKE_ORCH_EXIT=3 FAKE_ORCH_JSON=changes hrun "$POLICY_HOLD" "${hold_args[@]}"
-  [ "$HRC" = 3 ] && grep -q 'kept locally' "$HOLD_ERR" || return 1
-  ! git ls-remote --tags "$REMOTE" "refs/tags/wave-audit-block/$HOLD_HEAD/$HOLD_BASE/1-1" | grep -q . || return 1
-  FAKE_ORCH_EXIT=4 hrun "$POLICY_HOLD" "${hold_args[@]}"; [ "$HRC" = 12 ] || return 1
-  hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ] && grep -q 'CHANGES_REQUESTED review was posted' "$HOLD_ERR"
-}
-check_case t_prestop "a stop before dispatch (requester failure) bars release until a later hold"
-check_case t_post_race "a block recorded during the release POST voids the release"
-check_case t_local_block "a permanent block whose push failed still vetoes release in this checkout"
 
 # Mutation checks: each mutant reverts one production line a case pins; the
 # case must FAIL against it. A sed that changes nothing is itself a failure.
@@ -1997,41 +1727,15 @@ mutant() { # mutant <label> <case-fn> <sed-expr>
   [ "$ok" = 1 ] && pass "#2879 mutation caught: $label" || fail "#2879 mutation survived: $label"
 }
 mutant "default switch flipped to hold" t_switch_off 's/|| UNAVAILABLE_POLICY=fail-open$/|| UNAVAILABLE_POLICY=hold/'
+mutant "hold keys validated with the switch off" t_off_ignores_keys 's/^if \[ "\$UNAVAILABLE_POLICY" = hold \]; then$/if true; then/'
 mutant "held arm removed (fail open again)" t_hold_then_clear 's/^      record_hold "\$orc"$/      :/'
 mutant "approval loses audit_state" t_clean 's/audit_state:"approved", audited:true/audited:true/'
 mutant "attempt counter stuck at 1" t_terminal 's/^  n=\$((n + 1))$/  n=1/'
 mutant "terminal state re-dispatches" t_terminal 's/if \[ "\$HOLDS" -ge "\$HOLD_MAX" \]; then/if false; then/'
+mutant "manual recovery dropped from needs-owner" t_terminal 's/{mode:"manual", detail:\$recovery}/null/'
 mutant "binding evidence dropped" t_hold_then_clear 's/+ (\$s.barrier_escalation.wave_binding \/\/ {}) end)/end)/'
-mutant "release writes a watermark" t_release 's/^    exit 13$/    advance_watermark; exit 13/'
-mutant "release runs without a prior hold" t_bad_no_prior_hold 's/\[ "\$HOLDS" -ge 1 \] \\$/true \\/'
-mutant "placeholder brackets accepted" t_bad_brackets "s/\*'<'\*|\*'>'\*) die 3/*'@@never@@'*) die 3/"
-mutant "placeholder wording accepted" t_bad_placeholder_bare "s/\*'verbatim owner quote'\*) die 3/*'@@never@@'*) die 3/"
-t_readback_wrong_author() {
-  to_terminal || return 1
-  FAKE_READBACK_LOGIN=someone-else hrun "$POLICY_HOLD" "${hold_args[@]}" --owner-release "$QUOTE"
-  [ "$HRC" = 3 ]
-}
-mutant "release record not read back" t_readback_wrong_author 's/(.user.login \/\/ "") == \$by/true/'
-mutant "recovery command drops the range" t_terminal 's/ --base %s --head-sha %s%s --owner-release/ --owner-release/'
-mutant "non-hold outcomes not recorded" t_release_after_reject 's/^    1|3|6|7|8|10) record_block "\$orc" ;;$/    1|3|6|7|8|10) : ;;/'
-mutant "verdict carried by exit 3 not recorded" t_verdict_exit3 's/^    record_block 1$/    :/'
-mutant "live feedback not checked before the POST" t_live_feedback_before 's/|| die 3 "--owner-release refused for \${REPO}#\${PR}: \$blocker"/|| :/'
-mutant "live feedback not rechecked after the POST" t_live_feedback_after 's/|| die 3 "--owner-release: \$blocker after/|| : "/'
-mutant "standing CHANGES_REQUESTED review ignored" t_live_review 's/any(.state == "CHANGES_REQUESTED")/any(.state == "@@never@@")/'
-mutant "release reaches the vacuous watermark" t_empty_scope_release 's/^  \[ "\$OWNER_RELEASE_SET" = false \] \\$/  true \\/'
-mutant "@codex quote reaches the wrapper" t_codex_quote "s/grep -q '@codex'/grep -q '@@never@@'/"
-mutant "marker encoding lossy" t_lossless_marker '/mergepath-wave-audit-release:v1 %s/s/u002d/u0020/'
-mutant "block ordering ignored" t_release_after_stop 's/if \[ "\$n" -ge "\$holds" \]; then/if false; then/'
-mutant "requester feedback stop not recorded" t_release_after_requester_stop 's/^      \[ "\$UNAVAILABLE_POLICY" != hold \] || record_block 7$/      :/'
-mutant "approval not checked" t_release_after_approval 's/if \[ -n "\$pass" \]; then printf/if false; then printf/'
-mutant "final pair recheck removed" t_release_drift 's/^    revalidate_canary_pair "publishing the owner release"$/    :/'
+mutant "hold marker encoding lossy" t_lossless_hold_marker '/mergepath-wave-audit-hold:v1 %s/s/u002d/u0020/'
 mutant "finalization fails open" t_finalize_hold 's/^      \*) record_hold "\$orc" ;;$/      *) : ;;/'
-mutant "finalization recovery drops the flag" t_finalize_hold "s/printf ' --finalize-historical'/printf ''/"
-mutant "no write-ahead before dispatch" t_prestop 's/^  \[ "\$UNAVAILABLE_POLICY" != hold \] || record_block pending$/  :/'
-mutant "blocks not rechecked after the POST" t_post_race 's/|| die 3 "--owner-release: \$blocker, recorded after/|| : "/'
-mutant "local block records ignored" t_local_block 's/^\$local_refs$//'
-mutant "hold keys validated with the switch off" t_off_ignores_keys 's/^if \[ "\$UNAVAILABLE_POLICY" = hold \]; then$/if true; then/'
-mutant "release accepted under fail-open" t_bad_switch_off 's/\[ "\$UNAVAILABLE_POLICY" != hold \]; then/false; then/;s/^elif \[ "\$OWNER_RELEASE_SET" = true \]; then/elif false; then/'
 reset_holds
 
 echo "Summary: $PASS passed, $FAIL failed"
