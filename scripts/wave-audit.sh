@@ -960,7 +960,7 @@ recovery_text() { printf "$MANUAL_RECOVERY" "https://github.com/nathanjohnpayne/
 # post_canary_record <body-file> — posts through the reviewer wrapper and
 # prints the comment URL. Returns non-zero on failure; callers decide.
 post_canary_record() {
-  "$COMMENT_CMD" -- gh pr comment "$PR" --repo "$REPO" --body-file "$1" | tail -n 1
+  "$COMMENT_CMD" -- gh pr comment "$PR" --repo "$REPO" --body-file "$1" | tail -n 1 # NO_BARE_GH_WRITE_EXEMPT: COMMENT_CMD defaults to scripts/gh-as-reviewer.sh, which verifies the reviewer token; tests inject a fake.
   return "${PIPESTATUS[0]}"
 }
 
