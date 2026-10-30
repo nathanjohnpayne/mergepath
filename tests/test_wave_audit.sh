@@ -1774,12 +1774,26 @@ FAKE_READBACK=missing bad_readback "an unreadable record stays held"
 FAKE_READBACK_LOGIN=someone-else bad_readback "a record by another identity stays held"
 FAKE_READBACK_REPO=owner/other bad_readback "a record on another repository stays held"
 FAKE_READBACK=no-quote bad_readback "a record without the verbatim quote stays held"
-for bad in 'unavailable_policy: maybe' 'hold_max_attempts: 0' 'hold_max_attempts: 11' 'hold_max_attempts: two'; do
-  cat "$POLICY_GOOD" > "$WORK/policy-badhold.yml"; printf '  %s\n' "$bad" >> "$WORK/policy-badhold.yml"
+# Under hold, an invalid hold_max_attempts fails closed.
+for bad in 'hold_max_attempts: 0' 'hold_max_attempts: 11' 'hold_max_attempts: two'; do
+  cat "$POLICY_GOOD" > "$WORK/policy-badhold.yml"
+  printf '  unavailable_policy: hold\n  %s\n' "$bad" >> "$WORK/policy-badhold.yml"
   reset_holds
   FAKE_ORCH_EXIT=0 hrun "$WORK/policy-badhold.yml" "${hold_args[@]}"
-  [ "$HRC" = 3 ] && ! dispatched && pass "#2879: invalid '$bad' fails closed" || fail "#2879: invalid '$bad' (rc=$HRC)"
+  [ "$HRC" = 3 ] && ! dispatched && pass "#2879: under hold, invalid '$bad' fails closed" || fail "#2879: under hold, invalid '$bad' (rc=$HRC)"
 done
+# Switch off is inert: neither key can fail a run (owner, on #2887).
+t_off_ignores_keys() {
+  local bad
+  for bad in 'hold_max_attempts: 0' 'hold_max_attempts: two' 'unavailable_policy: maybe'; do
+    cat "$POLICY_GOOD" > "$WORK/policy-offbad.yml"; printf '  %s\n' "$bad" >> "$WORK/policy-offbad.yml"
+    reset_holds
+    FAKE_ORCH_EXIT=4 hrun "$WORK/policy-offbad.yml" "${hold_args[@]}"
+    [ "$HRC" = 4 ] && dispatched && [ "$(holds_on_origin)" = 0 ] && grep -q 'the wave may proceed on CI + lane' "$HOLD_ERR" || return 1
+  done
+  grep -q "is not hold; treating it as fail-open" "$HOLD_ERR"
+}
+check_case t_off_ignores_keys "switch off: invalid hold keys or an unknown policy value never fail the run"
 
 # Phase 4b on #2887: a release answers "no audit could run", never a range
 # whose audit ran and blocked, and it rechecks the pair after its writes.
@@ -1982,7 +1996,7 @@ mutant() { # mutant <label> <case-fn> <sed-expr>
   WA="$WA_PROD"
   [ "$ok" = 1 ] && pass "#2879 mutation caught: $label" || fail "#2879 mutation survived: $label"
 }
-mutant "default switch flipped to hold" t_switch_off 's/UNAVAILABLE_POLICY="${UNAVAILABLE_POLICY:-fail-open}"/UNAVAILABLE_POLICY="${UNAVAILABLE_POLICY:-hold}"/'
+mutant "default switch flipped to hold" t_switch_off 's/|| UNAVAILABLE_POLICY=fail-open$/|| UNAVAILABLE_POLICY=hold/'
 mutant "held arm removed (fail open again)" t_hold_then_clear 's/^      record_hold "\$orc"$/      :/'
 mutant "approval loses audit_state" t_clean 's/audit_state:"approved", audited:true/audited:true/'
 mutant "attempt counter stuck at 1" t_terminal 's/^  n=\$((n + 1))$/  n=1/'
@@ -2016,6 +2030,7 @@ mutant "finalization recovery drops the flag" t_finalize_hold "s/printf ' --fina
 mutant "no write-ahead before dispatch" t_prestop 's/^  \[ "\$UNAVAILABLE_POLICY" != hold \] || record_block pending$/  :/'
 mutant "blocks not rechecked after the POST" t_post_race 's/|| die 3 "--owner-release: \$blocker, recorded after/|| : "/'
 mutant "local block records ignored" t_local_block 's/^\$local_refs$//'
+mutant "hold keys validated with the switch off" t_off_ignores_keys 's/^if \[ "\$UNAVAILABLE_POLICY" = hold \]; then$/if true; then/'
 mutant "release accepted under fail-open" t_bad_switch_off 's/\[ "\$UNAVAILABLE_POLICY" != hold \]; then/false; then/;s/^elif \[ "\$OWNER_RELEASE_SET" = true \]; then/elif false; then/'
 reset_holds
 

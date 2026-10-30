@@ -469,14 +469,21 @@ case "$TIMEOUT" in ''|*[!0-9]*) die 3 "invalid propagation_audit.timeout_seconds
 DIFF_MAX="$(audit_field diff_max_bytes)"; DIFF_MAX="${DIFF_MAX:-800000}"
 case "$DIFF_MAX" in ''|*[!0-9]*) die 3 "invalid propagation_audit.diff_max_bytes '$DIFF_MAX'" ;; esac
 { [ "$DIFF_MAX" -ge 4096 ] && [ "$DIFF_MAX" -le 10485760 ]; } || die 3 "propagation_audit.diff_max_bytes out of range [4096,10485760]: $DIFF_MAX"
-UNAVAILABLE_POLICY="$(audit_field unavailable_policy)"; UNAVAILABLE_POLICY="${UNAVAILABLE_POLICY:-fail-open}"
-case "$UNAVAILABLE_POLICY" in
-  fail-open|hold) : ;;
-  *) die 3 "invalid propagation_audit.unavailable_policy '$UNAVAILABLE_POLICY' (expected fail-open|hold)" ;;
+# #2879: only `hold` turns the switch on, and only then are its keys
+# validated, so a switch-off run never fails on them (default-off is inert).
+# Any other value reads as fail-open.
+UNAVAILABLE_POLICY="$(audit_field unavailable_policy)"
+case "${UNAVAILABLE_POLICY:-fail-open}" in
+  hold|fail-open) ;;
+  *) log "WARNING: propagation_audit.unavailable_policy '$UNAVAILABLE_POLICY' is not hold; treating it as fail-open" ;;
 esac
-HOLD_MAX="$(audit_field hold_max_attempts)"; HOLD_MAX="${HOLD_MAX:-3}"
-case "$HOLD_MAX" in ''|*[!0-9]*) die 3 "invalid propagation_audit.hold_max_attempts '$HOLD_MAX'" ;; esac
-{ [ "$HOLD_MAX" -ge 1 ] && [ "$HOLD_MAX" -le 10 ]; } || die 3 "propagation_audit.hold_max_attempts out of range [1,10]: $HOLD_MAX"
+[ "$UNAVAILABLE_POLICY" = hold ] || UNAVAILABLE_POLICY=fail-open
+HOLD_MAX=3
+if [ "$UNAVAILABLE_POLICY" = hold ]; then
+  HOLD_MAX="$(audit_field hold_max_attempts)"; HOLD_MAX="${HOLD_MAX:-3}"
+  case "$HOLD_MAX" in ''|*[!0-9]*) die 3 "invalid propagation_audit.hold_max_attempts '$HOLD_MAX'" ;; esac
+  { [ "$HOLD_MAX" -ge 1 ] && [ "$HOLD_MAX" -le 10 ]; } || die 3 "propagation_audit.hold_max_attempts out of range [1,10]: $HOLD_MAX"
+fi
 if [ "$OWNER_RELEASE_SET" = true ] && [ "$UNAVAILABLE_POLICY" != hold ]; then
   die 3 "--owner-release needs propagation_audit.unavailable_policy: hold; under fail-open nothing is held"
 fi
