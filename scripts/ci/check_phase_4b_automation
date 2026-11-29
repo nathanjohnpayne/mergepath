@@ -45,6 +45,8 @@ REQUIRED_FILES=(
   "tests/test_phase_4b_heartbeat.sh"
   "tests/test_phase_4b_immutable_input.sh"
   "tests/test_phase_4b_round_cap.sh"
+  "tests/test_phase_4b_lint_budget.sh"
+  "scripts/lib/p4b-shellcheck-budget.sh"
   "tests/test_coderabbit_wait_status_probe.sh"
   "tests/fixtures/coderabbit_status_refusal.json"
   "tests/fixtures/coderabbit_quota_refusal.json"
@@ -90,6 +92,15 @@ fi
 # (e.g. SC1091 unfollowed `source`, the intentional &&/|| test idiom). No
 # -x, so we lint only these files and do not transitively re-lint repo libs.
 #
+# Each file gets its OWN shellcheck process, with extended analysis ON, and its
+# max RSS is measured and held to a budget (P4B_SHELLCHECK_RSS_BUDGET_MB,
+# default 2048). ShellCheck's dataflow analysis is superlinear in file size, so
+# one call over a 10,461-line script needed 10.8 GB and killed GitHub's 7.9 GB
+# private-repository runners (#3032). The suite is therefore a driver plus
+# parts under tests/phase_4b_automation/; the parts are found by glob and the
+# check fails closed if the directory is empty, a part is not sourced by the
+# driver, or the driver sources a part that is missing.
+#
 # When shellcheck is ABSENT this used to skip silently (#588). It now routes
 # through scripts/lib/lint-tooling.sh, which prints a loud WARN locally and, in
 # CI (or with MERGEPATH_REQUIRE_SHELLCHECK=1), fails hard — so a runner that has
@@ -102,20 +113,41 @@ if [ ! -f "$LINT_TOOLING_LIB" ]; then
 fi
 # shellcheck source=../lib/lint-tooling.sh
 . "$LINT_TOOLING_LIB"
+BUDGET_LIB="$REPO_ROOT/scripts/lib/p4b-shellcheck-budget.sh"
+if [ ! -f "$BUDGET_LIB" ]; then
+  echo "FAIL: missing required library: scripts/lib/p4b-shellcheck-budget.sh"
+  echo "check_phase_4b_automation: FAIL"
+  exit 1
+fi
+# shellcheck source=../lib/p4b-shellcheck-budget.sh
+. "$BUDGET_LIB"
+
+SUITE_PARTS_OK=1
+p4b_suite_parts "$REPO_ROOT" || { SUITE_PARTS_OK=0; FAILED=1; }
 if command -v shellcheck >/dev/null 2>&1; then
-  if ! shellcheck --severity=warning \
-      "$REPO_ROOT/scripts/phase-4b-review.sh" \
-      "$REPO_ROOT/scripts/phase-4b/lib.sh" \
-      "$REPO_ROOT/scripts/lib/codex-failure-markers.sh" \
-      "$REPO_ROOT/scripts/phase-4b/adapters/review-via-codex.sh" \
-      "$REPO_ROOT/scripts/phase-4b/adapters/review-via-claude.sh" \
-      "$REPO_ROOT/scripts/phase-4b/collect-enablement-evidence.sh" \
-      "$REPO_ROOT/tests/test_phase_4b_automation.sh" \
-      "$REPO_ROOT/scripts/phase-4b/heartbeat.sh" \
-      "$REPO_ROOT/scripts/phase-4b/immutable-input.sh" \
-      "$REPO_ROOT/tests/test_phase_4b_immutable_input.sh" \
-      "$REPO_ROOT/tests/test_phase_4b_heartbeat.sh"; then
-    echo "FAIL: shellcheck reported warnings/errors in the phase-4b scripts"; FAILED=1
+  LINT_FILES=(
+    "$REPO_ROOT/scripts/phase-4b-review.sh"
+    "$REPO_ROOT/scripts/phase-4b/lib.sh"
+    "$REPO_ROOT/scripts/lib/codex-failure-markers.sh"
+    "$REPO_ROOT/scripts/lib/p4b-shellcheck-budget.sh"
+    "$REPO_ROOT/scripts/phase-4b/adapters/review-via-codex.sh"
+    "$REPO_ROOT/scripts/phase-4b/adapters/review-via-claude.sh"
+    "$REPO_ROOT/scripts/phase-4b/collect-enablement-evidence.sh"
+    "$REPO_ROOT/tests/test_phase_4b_automation.sh"
+    "$REPO_ROOT/scripts/phase-4b/heartbeat.sh"
+    "$REPO_ROOT/scripts/phase-4b/immutable-input.sh"
+    "$REPO_ROOT/tests/test_phase_4b_immutable_input.sh"
+    "$REPO_ROOT/tests/test_phase_4b_heartbeat.sh"
+    "$REPO_ROOT/tests/test_phase_4b_lint_budget.sh"
+  )
+  if [ "$SUITE_PARTS_OK" -eq 1 ]; then
+    while IFS= read -r part; do
+      [ -n "$part" ] || continue
+      LINT_FILES+=("$REPO_ROOT/$part")
+    done <<< "$P4B_SUITE_PARTS"
+  fi
+  if ! p4b_shellcheck_lint_each "$REPO_ROOT" "${LINT_FILES[@]}"; then
+    echo "FAIL: shellcheck reported warnings/errors, or exceeded its memory budget, in the phase-4b scripts"; FAILED=1
   fi
 else
   lint_tooling_require_shellcheck || FAILED=1
@@ -238,6 +270,7 @@ p4b_self_test_supervise "$REPO_ROOT/$TEST"
 p4b_self_test_supervise bash "$REPO_ROOT/$TEST" --heartbeat-only
 p4b_self_test_supervise bash "$REPO_ROOT/tests/test_phase_4b_immutable_input.sh"
 p4b_self_test_supervise bash "$REPO_ROOT/tests/test_phase_4b_round_cap.sh"
+p4b_self_test_supervise bash "$REPO_ROOT/tests/test_phase_4b_lint_budget.sh"
 
 echo "check_phase_4b_automation: PASS"
 exit 0
