@@ -337,6 +337,8 @@ via `CODEX_BIN` / `CLAUDE_BIN`, which is how
 `tests/test_phase_4b_automation.sh` exercises the package without network or
 real model calls.
 
+`tests/test_phase_4b_automation.sh` is a driver that sources the ordered parts in `tests/phase_4b_automation/` in one shell, so the suite stays small enough for ShellCheck's extended analysis on a 7.9 GB runner (#3032). Both travel together when synced; `scripts/ci/check_phase_4b_automation --check` lints each part in its own process and fails when a part's max RSS is over `P4B_SHELLCHECK_RSS_BUDGET_MB` (default 2048).
+
 This recipe fakes `gh` and the reviewer CLI and nothing else. In particular it
 needs a **real** `node`, because the identity fence runs the shared contract
 parser under it. That is deliberate: `gh` is faked because it is the network
