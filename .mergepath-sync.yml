@@ -867,6 +867,9 @@ paths:
   - path: scripts/lib/lint-tooling.sh
     type: canonical
     consumers: all
+  - path: scripts/lib/p4b-shellcheck-budget.sh
+    type: canonical
+    consumers: all
   - path: scripts/lib/ci-check-modes.sh
     type: canonical
     consumers: all
@@ -2014,6 +2017,27 @@ paths:
       - "tests/test_coderabbit_wait_status_probe.sh" # bounded quota production probes (#2120)
       - "tests/fixtures/coderabbit_quota_refusal.json" # exact native consumer refusal body
       - "scripts/lib/p4b-review-provenance.sh"   # #2968, the orchestrator and checker under test hard-source it
+      - "tests/phase_4b_automation/"   # #3032, the suite's parts, sourced in order by this driver
+  # The parts of tests/test_phase_4b_automation.sh (#3032). The driver sources
+  # them in file-name order in its own shell; check_phase_4b_automation lints
+  # each one in its own ShellCheck process and fails closed when the driver and
+  # this directory disagree. A consumer without them has a driver that sources
+  # nothing, so they travel with it as one versioned suite.
+  - path: tests/phase_4b_automation/
+    type: kit
+    consumers: all
+  # Hard-required by scripts/ci/check_phase_4b_automation (#3032): the
+  # memory-budgeted ShellCheck helper's tests.
+  - path: tests/test_phase_4b_lint_budget.sh
+    type: canonical
+    consumers: all
+    requires:
+      - "scripts/lib/p4b-shellcheck-budget.sh"
+      - "scripts/lib/lint-tooling.sh"
+      - "scripts/lib/ci-check-modes.sh"
+      - "scripts/ci/check_phase_4b_automation"
+      - "tests/test_phase_4b_automation.sh"
+      - "tests/phase_4b_automation/"
   # Advisory heartbeat tests execute the real orchestrator with fake boundaries.
   # Core assertions run on consumers; curated-wave fixtures run only on the hub.
   - path: tests/test_phase_4b_immutable_input.sh
@@ -2031,6 +2055,7 @@ paths:
       - "scripts/phase-4b-review.sh"
       - "scripts/phase-4b/"
       - "tests/test_phase_4b_automation.sh"
+      - "tests/phase_4b_automation/"   # #3032, the parts the driver sources
       - "scripts/lib/pr-body-contract.sh"
       - "scripts/lib/pr-body-contract.mjs"
       - "scripts/lib/reviewers-helpers.sh"
@@ -3054,6 +3079,9 @@ paths:
       - "tests/test_check_coderabbit_config.sh"  # check_coderabbit_config_tests (#481/#482)
       - "tests/test_check_propagation_closure.sh"  # check_propagation_closure (#521)
       - "tests/test_phase_4b_automation.sh"  # check_phase_4b_automation (#579)
+      - "tests/phase_4b_automation/"  # check_phase_4b_automation (#3032), the suite's parts, linted one by one
+      - "tests/test_phase_4b_lint_budget.sh"  # check_phase_4b_automation (#3032)
+      - "scripts/lib/p4b-shellcheck-budget.sh"  # check_phase_4b_automation (#3032)
       - "tests/test_phase_4b_heartbeat.sh"  # check_phase_4b_automation (#1589)
       - "tests/test_phase_4b_escalation.cjs" # deterministic dispatch tripwires (#1757)
       - "tests/test_phase_4b_accounting.sh"  # check_phase_4b_accounting (#602)

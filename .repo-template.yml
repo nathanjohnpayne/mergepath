@@ -6,6 +6,9 @@
 # Keep this file small and only add entries when the default conventions
 # (filename match of test against spec basename) don't cover the case.
 
+# Entries naming tests/test_phase_4b_automation.sh name its driver. The suite body
+# lives in the parts under tests/phase_4b_automation/, which the driver sources
+# and which travel with it.
 # Map each spec_id (frontmatter or basename) to one or more test files.
 # Used by check_spec_test_alignment when the default filename search
 # wouldn't find the test.
