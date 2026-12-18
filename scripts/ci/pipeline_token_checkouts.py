@@ -179,7 +179,7 @@ TRUSTED_CHECKOUT_INPUTS = {
 # prints.
 REVIEWED_CANDIDATE_CHECKOUTS = {
     ("pr-review-policy.yml", "external-review-labeling"): {
-        "sha256": "f24a52ef2b6a1eabe5949712dd79e0f60853d4ba1ae1d157c8a0a9b5831e2cad",
+        "sha256": "28fa9b0ae6c08e9f53d1fb3463dc0ca4d9084e6a9616b77b7f5024aa41e2f794",
         "reason": (
             "#2725 C6/C7: the candidate tree is diffed and byte-verified as data; "
             "the classifier runs from the default branch's blob of "
