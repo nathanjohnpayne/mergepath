@@ -185,7 +185,10 @@ else
 fi
 out="$(PATH="$FAKE:$PATH" env -u P4B_SHELLCHECK_RSS_BUDGET_MB "$CHECK" --check 2>&1)" && rc=0 || rc=$?
 n_lines="$(grep -c '^shellcheck .*: max RSS [0-9]* MB (budget 2048 MB)$' <<< "$out" || true)"
-parts="$(find "$ROOT/tests/phase_4b_automation" -maxdepth 1 -name '*.sh' | wc -l | tr -d ' ')"
+# Count the parts the driver sources (the set --check lints), not the files on
+# disk: a consumer may keep unsourced extras in this allow-extras kit.
+p4b_suite_parts "$ROOT" >/dev/null || true
+parts="$(grep -c . <<< "$P4B_SUITE_PARTS" || true)"
 if [ "$rc" -eq 0 ] && [ "$n_lines" -ge $((parts + 1)) ] \
    && grep -q '^shellcheck tests/phase_4b_automation/15-.*max RSS' <<< "$out"; then
   pass "--check passes at the default budget and prints one MB line per linted file ($n_lines lines, $parts parts)"
