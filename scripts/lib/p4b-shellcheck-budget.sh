@@ -42,9 +42,10 @@ p4b_shellcheck_budget_mb() {
 
 # p4b_suite_parts <repo-root> — find the parts of the split suite and prove the
 # driver sources exactly those, in order. Prints FAIL lines on stdout and
-# returns 1 when: the parts directory is missing or holds no part, a part exists
-# that the driver does not source, the driver sources a part that is missing,
-# a part is sourced twice, or the sourcing order is not the file-name order.
+# returns 1 when: the parts directory is missing or holds no part, the driver
+# sources a part that is missing, a part is sourced twice, the sourcing order
+# is not the file-name order, or (on the hub only) a part exists that the
+# driver does not source. On a consumer an unsourced file is a WARN.
 # On success P4B_SUITE_PARTS holds the repo-relative paths, one per line.
 p4b_suite_parts() {
   local root="$1" rc=0 f base
@@ -84,14 +85,25 @@ p4b_suite_parts() {
       echo "FAIL: tests/test_phase_4b_automation.sh sources tests/phase_4b_automation/$base, which does not exist"; rc=1
     fi
   done <<< "$sourced"
+  # The driver's source lines are the canonical inventory. The parts directory
+  # is a kit (allow-extras): a consumer's sync keeps a local file, or a part
+  # removed upstream, so an unsourced *.sh fails only on the hub (recognised by
+  # scripts/sync-to-downstream.sh, which consumers do not receive) and is a
+  # WARN elsewhere. Unsourced files are not linted.
   while IFS= read -r base; do
     [ -n "$base" ] || continue
     case $'\n'"$sourced" in
       *$'\n'"$base"$'\n'*) ;;
-      *) echo "FAIL: tests/phase_4b_automation/$base is not sourced by tests/test_phase_4b_automation.sh (its tests would silently never run)"; rc=1 ;;
+      *)
+        if [ -f "$root/scripts/sync-to-downstream.sh" ]; then
+          echo "FAIL: tests/phase_4b_automation/$base is not sourced by tests/test_phase_4b_automation.sh (its tests would silently never run)"; rc=1
+        else
+          echo "WARN: tests/phase_4b_automation/$base is not sourced by tests/test_phase_4b_automation.sh; it is not part of the suite and is neither run nor linted"
+        fi
+        ;;
     esac
   done <<< "$on_disk"
-  if [ "$rc" -eq 0 ] && [ "$sourced" != "$on_disk" ]; then
+  if [ "$rc" -eq 0 ] && [ "$sourced" != "$(printf '%s' "$sourced" | LC_ALL=C sort)"$'\n' ]; then
     echo "FAIL: tests/test_phase_4b_automation.sh sources the parts out of file-name order"
     rc=1
   fi
@@ -99,7 +111,7 @@ p4b_suite_parts() {
   while IFS= read -r base; do
     [ -n "$base" ] || continue
     P4B_SUITE_PARTS="${P4B_SUITE_PARTS}tests/phase_4b_automation/${base}"$'\n'
-  done <<< "$on_disk"
+  done <<< "$sourced"
   return 0
 }
 

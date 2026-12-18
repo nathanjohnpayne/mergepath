@@ -98,8 +98,9 @@ fi
 # one call over a 10,461-line script needed 10.8 GB and killed GitHub's 7.9 GB
 # private-repository runners (#3032). The suite is therefore a driver plus
 # parts under tests/phase_4b_automation/; the parts are found by glob and the
-# check fails closed if the directory is empty, a part is not sourced by the
-# driver, or the driver sources a part that is missing.
+# check fails closed if the directory is empty or the driver sources a part
+# that is missing. A file there that the driver does not source fails on the
+# hub and is a WARN on a consumer (the directory is an allow-extras kit).
 #
 # When shellcheck is ABSENT this used to skip silently (#588). It now routes
 # through scripts/lib/lint-tooling.sh, which prints a loud WARN locally and, in

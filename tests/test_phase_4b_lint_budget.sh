@@ -65,29 +65,29 @@ printf '#!/usr/bin/env bash\ntrue\n' > "$ENF/sub/clean.sh"
 printf '#!/usr/bin/env bash\ntrue\n' > "$ENF/sub/dirty.sh"
 
 out="$(PATH="$FAKE:$PATH" P4B_SHELLCHECK_RSS_BUDGET_MB=1 p4b_shellcheck_lint_each "$ENF" "$ENF/sub/clean.sh" 2>&1)" && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'FAIL: shellcheck sub/clean.sh: max RSS [0-9]* MB is over the 1 MB budget'; then
+if [ "$rc" -ne 0 ] && grep -q 'FAIL: shellcheck sub/clean.sh: max RSS [0-9]* MB is over the 1 MB budget' <<< "$out"; then
   pass "a run over a 1 MB budget fails and names the file"
 else
   fail "budget 1 should fail naming sub/clean.sh (rc=$rc): $out"
 fi
 
 out="$(PATH="$FAKE:$PATH" env -u P4B_SHELLCHECK_RSS_BUDGET_MB bash -c ". '$ROOT/scripts/lib/lint-tooling.sh'; . '$LIB'; p4b_shellcheck_lint_each '$ENF' '$ENF/sub/clean.sh'" 2>&1)" && rc=0 || rc=$?
-if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '^shellcheck sub/clean.sh: max RSS [0-9]* MB (budget 2048 MB)$'; then
+if [ "$rc" -eq 0 ] && grep -q '^shellcheck sub/clean.sh: max RSS [0-9]* MB (budget 2048 MB)$' <<< "$out"; then
   pass "the default budget passes and prints the measured MB"
 else
   fail "default budget should pass with a per-file MB line (rc=$rc): $out"
 fi
 
 out="$(PATH="$FAKE:$PATH" p4b_shellcheck_lint_each "$ENF" "$ENF/sub/dirty.sh" "$ENF/sub/clean.sh" 2>&1)" && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'FAIL: shellcheck exited 1 for sub/dirty.sh' \
-   && printf '%s' "$out" | grep -q '^shellcheck sub/clean.sh: max RSS'; then
+if [ "$rc" -ne 0 ] && grep -q 'FAIL: shellcheck exited 1 for sub/dirty.sh' <<< "$out" \
+   && grep -q '^shellcheck sub/clean.sh: max RSS' <<< "$out"; then
   pass "a ShellCheck warning fails the step and the remaining files are still linted"
 else
   fail "a warning should fail and still lint the next file (rc=$rc): $out"
 fi
 
 out="$(PATH="$FAKE:$PATH" p4b_shellcheck_lint_each "$ENF" "$ENF/sub/missing.sh" 2>&1)" && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'FAIL: missing file to lint: sub/missing.sh'; then
+if [ "$rc" -ne 0 ] && grep -q 'FAIL: missing file to lint: sub/missing.sh' <<< "$out"; then
   pass "a missing file fails closed"
 else
   fail "a missing file should fail (rc=$rc): $out"
@@ -97,7 +97,7 @@ fi
 if command -v shellcheck >/dev/null 2>&1; then
   out="$(P4B_SHELLCHECK_RSS_BUDGET_MB=1 p4b_shellcheck_lint_each "$ENF" "$ENF/sub/clean.sh" 2>&1)" && rc=0 || rc=$?
   out2="$(p4b_shellcheck_lint_each "$ENF" "$ENF/sub/clean.sh" 2>&1)" && rc2=0 || rc2=$?
-  if [ "$rc" -ne 0 ] && [ "$rc2" -eq 0 ] && printf '%s' "$out" | grep -q 'is over the 1 MB budget'; then
+  if [ "$rc" -ne 0 ] && [ "$rc2" -eq 0 ] && grep -q 'is over the 1 MB budget' <<< "$out"; then
     pass "the real shellcheck binary is measured: over a 1 MB budget fails, default passes"
   else
     fail "real shellcheck measurement wrong (rc=$rc rc2=$rc2): $out / $out2"
@@ -112,13 +112,13 @@ NOPY="$WORK/nopy"; mkdir -p "$NOPY"
 for t in bash env mktemp rm cat; do ln -s "$(command -v "$t")" "$NOPY/$t"; done
 cp "$FAKE/shellcheck" "$NOPY/shellcheck"
 out="$(PATH="$NOPY" CI=true MERGEPATH_REQUIRE_SHELLCHECK='' p4b_shellcheck_lint_each "$ENF" "$ENF/sub/clean.sh" 2>&1)" && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'FAIL: python3 is required to measure ShellCheck memory'; then
+if [ "$rc" -ne 0 ] && grep -q 'FAIL: python3 is required to measure ShellCheck memory' <<< "$out"; then
   pass "missing python3 fails closed in CI"
 else
   fail "missing python3 should fail in CI (rc=$rc): $out"
 fi
 out="$(PATH="$NOPY" CI='' MERGEPATH_REQUIRE_SHELLCHECK=0 p4b_shellcheck_lint_each "$ENF" "$ENF/sub/clean.sh" 2>&1)" && rc=0 || rc=$?
-if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'WARN: python3 is not installed'; then
+if [ "$rc" -eq 0 ] && grep -q 'WARN: python3 is not installed' <<< "$out"; then
   pass "missing python3 warns, still lints, and passes locally"
 else
   fail "missing python3 should warn locally (rc=$rc): $out"
@@ -140,7 +140,7 @@ mk_tree() { # <name> <driver-sourced names...> -- <names on disk...>
 expect_fail() { # <label> <regex> <tree>
   local out rc=0
   out="$(p4b_suite_parts "$3" 2>&1)" || rc=$?
-  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "$2"; then pass "$1"; else fail "$1 (rc=$rc): $out"; fi
+  if [ "$rc" -ne 0 ] && grep -q "$2" <<< "$out"; then pass "$1"; else fail "$1 (rc=$rc): $out"; fi
 }
 t="$(mk_tree good 01-a.sh 02-b.sh -- 01-a.sh 02-b.sh)"
 if p4b_suite_parts "$t" >/dev/null && [ "$P4B_SUITE_PARTS" = $'tests/phase_4b_automation/01-a.sh\ntests/phase_4b_automation/02-b.sh\n' ]; then
@@ -149,7 +149,16 @@ else
   fail "a consistent tree should be accepted (got: $P4B_SUITE_PARTS)"
 fi
 expect_fail "an empty parts directory fails" 'holds no \*.sh part' "$(mk_tree empty --)"
-expect_fail "a part the driver never sources fails" '02-b.sh is not sourced' "$(mk_tree extra 01-a.sh -- 01-a.sh 02-b.sh)"
+t="$(mk_tree extra 01-a.sh -- 01-a.sh 02-b.sh)"
+out="$(p4b_suite_parts "$t" 2>&1)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && grep -q 'WARN: tests/phase_4b_automation/02-b.sh is not sourced' <<< "$out" \
+   && p4b_suite_parts "$t" >/dev/null && [ "$P4B_SUITE_PARTS" = $'tests/phase_4b_automation/01-a.sh\n' ]; then
+  pass "on a consumer an unsourced extra file warns and is left out of the suite (kit allow-extras)"
+else
+  fail "an unsourced extra on a consumer should warn, not fail (rc=$rc): $out"
+fi
+t="$(mk_tree hubextra 01-a.sh -- 01-a.sh 02-b.sh)"; mkdir -p "$t/scripts"; : > "$t/scripts/sync-to-downstream.sh"
+expect_fail "on the hub a part the driver never sources fails" '02-b.sh is not sourced' "$t"
 expect_fail "a sourced part that is missing fails" '03-c.sh, which does not exist' "$(mk_tree gone 01-a.sh 03-c.sh -- 01-a.sh)"
 expect_fail "a part sourced twice fails" 'more than once' "$(mk_tree dup 01-a.sh 01-a.sh -- 01-a.sh)"
 expect_fail "parts sourced out of order fail" 'out of file-name order' "$(mk_tree order 02-b.sh 01-a.sh -- 01-a.sh 02-b.sh)"
@@ -168,17 +177,17 @@ fi
 # --- the real check applies the guard -----------------------------------------------
 echo "check_phase_4b_automation --check"
 out="$(PATH="$FAKE:$PATH" P4B_SHELLCHECK_RSS_BUDGET_MB=1 "$CHECK" --check 2>&1)" && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'FAIL: shellcheck tests/phase_4b_automation/01-modes-publication.sh: max RSS [0-9]* MB is over the 1 MB budget' \
-   && printf '%s' "$out" | grep -q 'check_phase_4b_automation: FAIL'; then
+if [ "$rc" -ne 0 ] && grep -q 'FAIL: shellcheck tests/phase_4b_automation/01-modes-publication.sh: max RSS [0-9]* MB is over the 1 MB budget' <<< "$out" \
+   && grep -q 'check_phase_4b_automation: FAIL' <<< "$out"; then
   pass "--check fails with a 1 MB budget and names the part that is over it"
 else
   fail "--check should fail over a 1 MB budget (rc=$rc): $(printf '%s' "$out" | tail -5)"
 fi
 out="$(PATH="$FAKE:$PATH" env -u P4B_SHELLCHECK_RSS_BUDGET_MB "$CHECK" --check 2>&1)" && rc=0 || rc=$?
-n_lines="$(printf '%s\n' "$out" | grep -c '^shellcheck .*: max RSS [0-9]* MB (budget 2048 MB)$' || true)"
+n_lines="$(grep -c '^shellcheck .*: max RSS [0-9]* MB (budget 2048 MB)$' <<< "$out" || true)"
 parts="$(find "$ROOT/tests/phase_4b_automation" -maxdepth 1 -name '*.sh' | wc -l | tr -d ' ')"
 if [ "$rc" -eq 0 ] && [ "$n_lines" -ge $((parts + 1)) ] \
-   && printf '%s' "$out" | grep -q '^shellcheck tests/phase_4b_automation/15-.*max RSS'; then
+   && grep -q '^shellcheck tests/phase_4b_automation/15-.*max RSS' <<< "$out"; then
   pass "--check passes at the default budget and prints one MB line per linted file ($n_lines lines, $parts parts)"
 else
   fail "--check should pass at the default budget (rc=$rc, mb lines=$n_lines): $(printf '%s' "$out" | tail -5)"
