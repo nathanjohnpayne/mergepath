@@ -179,14 +179,16 @@ fi
 # override deliberate and audit-greppable). Logged with a clear ⚠️
 # trail when used.
 
-# hosting_targets: one compact JSON object per Hosting target in
-# firebase.json, `{"public": "<dir>", "ignore": ["<ERE>", ...]}`. No
-# firebase.json, no Hosting, nothing printed. firebase.json is read the way
-# the Firebase CLI reads it (cjson: `//` and `/* */` comments allowed), and
-# each target's `ignore` globs become anchored EREs over paths relative to its
-# public directory (`**/` any depth, `*` and `?` within one segment), since
-# Hosting never uploads what they match. Anything that cannot be read fails
-# closed: the upload set is unknown.
+# hosting_targets: for each Hosting target in firebase.json, a `P<TAB><dir>`
+# line for its public directory followed by one `I<TAB><ERE>` line per
+# `ignore` glob. No firebase.json, no Hosting, nothing printed. firebase.json
+# is read the way the Firebase CLI reads it (cjson: `//` and `/* */` comments
+# allowed), and each glob becomes an anchored ERE over paths relative to the
+# public directory, since Hosting never uploads what it matches. As in
+# Hosting's matcher, `**` is recursive only as a whole path segment;
+# elsewhere it is `*`, and `*` and `?` stay within one segment. Anything that
+# cannot be read fails closed: the upload set is unknown. Only node (which the
+# Firebase CLI runs on) is needed.
 hosting_targets() {
   [[ -f firebase.json ]] || return 0
   if ! command -v node >/dev/null 2>&1; then
@@ -213,16 +215,28 @@ hosting_targets() {
       } else { out += c; i++; }
     }
     const cfg = JSON.parse(out);
-    const ere = (glob) => "^" + glob.split(/(\*\*\/|\*\*|\*|\?)/).map((t) =>
-      t === "**/" ? "(.*/)?" : t === "**" ? ".*" : t === "*" ? "[^/]*" : t === "?" ? "[^/]"
-        : t.replace(/[.^$+(){}|[\]\\]/g, "\\$&")).join("") + "$";
+    const seg = (s) => s.split(/(\*+|\?)/).map((t) =>
+      t.startsWith("*") ? "[^/]*" : t === "?" ? "[^/]"
+        : t.replace(/[.^$+(){}|[\]\\]/g, "\\$&")).join("");
+    const ere = (glob) => {
+      const parts = glob.split("/");
+      let re = "";
+      parts.forEach((p, i) => {
+        const last = i === parts.length - 1;
+        if (p === "**") re += last ? ".*" : "(.*/)?";
+        else re += seg(p) + (last ? "" : "/");
+      });
+      return "^" + re + "$";
+    };
+    const line = (s) => { if (/[\t\n\r]/.test(s)) throw new Error("tab or newline in a Hosting path"); return s; };
     for (const h of [].concat(cfg.hosting ?? [])) {
       if (h === null || typeof h !== "object") throw new Error("hosting entry is not an object");
       if (h.public === undefined) continue;
       if (typeof h.public !== "string") throw new Error("hosting.public is not a string");
       const ignore = h.ignore ?? [];
       if (!Array.isArray(ignore) || ignore.some((g) => typeof g !== "string")) throw new Error("hosting.ignore is not a list of strings");
-      console.log(JSON.stringify({ public: h.public, ignore: ignore.map(ere) }));
+      console.log("P\t" + line(h.public));
+      for (const g of ignore) console.log("I\t" + line(ere(g)));
     }
   '; then
     echo "Refusing to deploy: firebase.json could not be parsed, so the files Hosting would upload are unknown." >&2
@@ -242,13 +256,22 @@ undeployable_files() {
   local -a ignore
   targets="$(hosting_targets)" || exit 1
   list="$(mktemp)"
-  while IFS= read -r target; do
-    [[ -n "$target" ]] || continue
-    dir="$(jq -r '.public' <<<"$target")" || exit 1
+  local -a dirs=() ignores=()
+  while IFS=$'\t' read -r kind re; do
+    case "$kind" in
+      P) dirs+=("$re"); ignores+=("") ;;
+      I) ignores[${#ignores[@]}-1]+="$re"$'\n' ;;
+      '') ;;
+      *) rm -f "$list"; echo "Refusing to deploy: unreadable Hosting target list." >&2; exit 1 ;;
+    esac
+  done <<<"$targets"
+  local i
+  for i in ${dirs[@]+"${!dirs[@]}"}; do
+    dir="${dirs[$i]}"
     dir="${dir#./}"; dir="${dir%/}"; [[ -n "$dir" ]] || dir=.
     [[ -d "$dir" ]] || continue
     ignore=()
-    while IFS= read -r re; do ignore+=("$re"); done < <(jq -r '.ignore[]' <<<"$target")
+    while IFS= read -r re; do [[ -n "$re" ]] && ignore+=("$re"); done <<<"${ignores[$i]}"
     # A failed read must not downgrade a source directory to build output.
     tracked="$(git ls-files -- "$dir")" || { rm -f "$list"; exit 1; }
     source=false
@@ -271,7 +294,7 @@ undeployable_files() {
         fi
       done <"$list"
     done
-  done <<<"$targets"
+  done
   rm -f "$list"
 }
 

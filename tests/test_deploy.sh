@@ -610,6 +610,32 @@ run_guard3 case24 "$B24" PATH="$WORKDIR/case24-bin:$STUB_DIR:$PATH"
 expect_g2 refused case24 "tracked-read-fails: a failed tracked-file read refuses rather than downgrading public/ to build output" \
   'index.lock held' '!Deploying via'
 
+# Case 25 (CodeRabbit on #3046): `**` is recursive only as a whole path
+# segment, as in Hosting's matcher. `**.json` stays within one segment, so a
+# nested credential is still uploaded and refuses; `**/*.json` excludes it.
+B25="$WORKDIR/case25-glob-segment"
+init_hosting_repo "$B25"
+mkdir -p "$B25/dist/nested"
+echo k >"$B25/dist/nested/service-account.json"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["**.json"]}]}' >"$B25/firebase.json"
+git -C "$B25" commit --quiet -am "segment-local ignore"
+run_guard3 case25 "$B25"
+expect_g2 refused case25 "glob-segment: ignore **.json does not reach a nested dist/nested/service-account.json" 'dist/nested/service-account.json'
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["**/*.json"]}]}' >"$B25/firebase.json"
+git -C "$B25" commit --quiet -am "recursive ignore"
+run_guard3 case25b "$B25"
+expect_g2 deployed case25b "glob-recursive: ignore **/*.json excludes the nested file Hosting will not upload" '!dist/nested/service-account.json'
+
+# Case 26 (CodeRabbit on #3046): the guard needs no jq. A jq that fails when
+# called sits first on PATH; the deploy still reads firebase.json and runs.
+B26="$WORKDIR/case26-no-jq"
+init_hosting_repo "$B26"
+mkdir -p "$WORKDIR/case26-bin"
+printf '#!/usr/bin/env bash\necho "jq was called" >&2\nexit 127\n' >"$WORKDIR/case26-bin/jq"
+chmod +x "$WORKDIR/case26-bin/jq"
+run_guard3 case26 "$B26" PATH="$WORKDIR/case26-bin:$STUB_DIR:$PATH"
+expect_g2 deployed case26 "no-jq: the Hosting guard reads firebase.json without jq" '!jq was called'
+
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
