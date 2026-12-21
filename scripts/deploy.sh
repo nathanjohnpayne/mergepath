@@ -223,15 +223,15 @@ hosting_targets() {
     // backslash escape is dropped, so files it would have excluded are
     // checked instead: an approximation could skip a file Hosting uploads,
     // and dropping can only refuse more (Codex and CodeRabbit on #3046).
-    // Other glob syntax (braces, extglobs) is escaped as literal text, which
-    // matches no more than Hosting does.
+    // Brace and extglob patterns are dropped the same way: read literally,
+    // they would skip a literally named file that Hosting uploads.
     const seg = (s) => s.split(/(\*+|\?)/).map((t) =>
       t.startsWith("*") ? "[^/]*" : t === "?" ? "[^/]"
         : t.replace(/[.^$+(){}|[\]\\]/g, "\\$&")).join("");
     // Hosting always skips these, whatever the target configures.
     const builtin = [".firebase/*", "**/firebase-debug.log", "**/firebase-debug.*.log"];
     const ere = (glob) => {
-      if (/[[\\]/.test(glob)) throw new Error("unusable");
+      if (/[[\\{}]|[?*+@!]\(/.test(glob)) throw new Error("unusable");
       const parts = glob.split("/");
       let re = "";
       parts.forEach((p, i) => {
@@ -361,6 +361,21 @@ EOF
     exit 1
   fi
 fi
+# The guard reads the Hosting public directories from firebase.json. A
+# forwarded option that makes Firebase upload a different set (another config
+# file, or a public directory override) would have it check the wrong files,
+# so such an option refuses (CodeRabbit and Codex on #3046; #3050).
+for arg in ${DEPLOY_ARGS[@]+"${DEPLOY_ARGS[@]}"}; do
+  case "$arg" in
+    --config|--config=*|-c|-c?*|--public|--public=*)
+      if [[ "${DEPLOY_ALLOW_DIRTY:-}" == "1" ]]; then
+        echo "⚠️  DEPLOY_ALLOW_DIRTY=1: deploying with '$arg', which guard 3 does not check." >&2
+      else
+        echo "Refusing to deploy: the forwarded option '$arg' changes which files Hosting uploads, and guard 3 checks only the public directories firebase.json names. Set DEPLOY_ALLOW_DIRTY=1 to override." >&2
+        exit 1
+      fi ;;
+  esac
+done
 refuse_undeployable "before the build"
 
 # Step 1: Build

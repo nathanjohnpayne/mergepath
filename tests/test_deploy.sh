@@ -470,7 +470,7 @@ run_guard3() {  # <tag> <repo> [env assignments...] -- sets G2_RC, as run_guard2
     cd "$repo" || exit 99
     unset DEPLOY_ALLOW_DIRTY
     env PATH="$STUB_DIR:$PATH" OFD_LOG="$WORKDIR/$tag.ofd" "$@" \
-      bash "$SCRIPT" --force --skip-cf-purge ${G3_SKIP_BUILD---skip-build}
+      bash "$SCRIPT" --force --skip-cf-purge ${G3_SKIP_BUILD---skip-build} ${G3_FORWARD:+-- $G3_FORWARD}
   ) >"$WORKDIR/$tag.out" 2>"$WORKDIR/$tag.err"
   G2_RC=$?
   set -e
@@ -685,6 +685,31 @@ printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","
 git -C "$B30" commit --quiet -am "supported beside dropped"
 run_guard3 case30 "$B30"
 expect_g2 deployed case30 "supported-beside-dropped: keys/*.pem is still honoured when a class glob is dropped" '!dist/keys/site.pem'
+
+# Case 31 (CodeRabbit on #3046): brace and extglob ignores are dropped like
+# classes, so a literally named credential they would skip is checked.
+B31="$WORKDIR/case31-brace-extglob"
+init_hosting_repo "$B31"
+mkdir -p "$B31/dist"
+echo k >"$B31/dist/credentials{prod,dev}.json"
+echo k >"$B31/dist/credentials@(prod|dev).json"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials{prod,dev}.json","credentials@(prod|dev).json"]}]}' >"$B31/firebase.json"
+git -C "$B31" commit --quiet -am "brace and extglob ignores"
+run_guard3 case31 "$B31"
+expect_g2 refused case31 "brace-extglob: brace and extglob ignores skip nothing" 'dist/credentials{prod,dev}.json' 'dist/credentials@(prod|dev).json'
+
+# Case 32 (CodeRabbit and Codex on #3046, #3050): a forwarded option that
+# changes the upload set refuses, since guard 3 reads only firebase.json.
+B32="$WORKDIR/case32-forwarded-override"
+init_hosting_repo "$B32"
+for opt in --config=firebase.prod.json --public=dist; do
+  G3_FORWARD="$opt --only hosting" run_guard3 "case32$opt" "$B32"
+  expect_g2 refused "case32$opt" "forwarded-override: $opt refuses" "forwarded option '$opt'"
+done
+G3_FORWARD="--only hosting" run_guard3 case32c "$B32"
+expect_g2 deployed case32c "forwarded-ordinary: an ordinary forwarded option still deploys" '!forwarded option'
+G3_FORWARD="--public=dist" run_guard3 case32d "$B32" DEPLOY_ALLOW_DIRTY=1
+expect_g2 deployed case32d "forwarded-override-break-glass: DEPLOY_ALLOW_DIRTY=1 deploys with a banner" "deploying with '--public=dist'"
 
 # ---------------------------------------------------------------------------
 # Summary
