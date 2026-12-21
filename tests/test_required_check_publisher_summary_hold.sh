@@ -116,6 +116,7 @@ cat >"$TMP/scripts/workflow/codex-p1-relay-pending.sh" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$RELAY_LOG"
 echo "fixture relay rc=$RELAY_RC"
+[ "$RELAY_RC" -ne 0 ] || echo "relay-source-inventory=[]"
 exit "$RELAY_RC"
 SH
 printf '#!/bin/sh\necho fixture-fingerprint\n' >"$TMP/scripts/review-feedback-surface-fingerprint.sh"
@@ -500,13 +501,15 @@ record "Codex driver rc 3 (snapshot drift exhausted) receives no flag and remain
 CODEX_RC=0; export CODEX_RC
 
 # The driver runs in report mode on the generation gate() opened (id 17 from
-# the rcg_open double), never the gate script directly, after the relay scan;
+# the rcg_open double), never the gate script directly, between two relay
+# scans that report the same inventory (the second is the #3041 audit's
+# post-evaluation re-scan);
 # gate() publishes its verdict and its title through the one owned PATCH.
 reset_case
 run_call "$CODEX_CALL" >"$TMP/codex0.out"
 set +e
 [ "$(cat "$DRIVER_LOG")" = $'7 example/repo abc123 17 fingerprint\treport\tunset' ] \
-  && [ "$(cat "$RELAY_LOG")" = "example/repo 7" ] && [ ! -s "$GATE_ENV_LOG" ] \
+  && [ "$(cat "$RELAY_LOG")" = $'example/repo 7\nexample/repo 7' ] && [ ! -s "$GATE_ENV_LOG" ] \
   && [ "$had_infra_error" -eq 0 ] && one_post \
   && grep -q -- '-f conclusion=success' "$GH_CALL_LOG" \
   && grep -q -- '-f output\[title\]=fixture driver verdict rc=0' "$GH_CALL_LOG"

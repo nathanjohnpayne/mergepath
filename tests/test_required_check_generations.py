@@ -816,7 +816,7 @@ rcg_close owner/repo 7 {HEAD} '{CONTEXT}' "$old" success 'old success' clean'''
             functions.append(program[start:program.index("\n}", start) + 2])
         gate = "\n".join(functions)
         (self.path / "scripts/review-feedback-surface-fingerprint.sh").write_text("#!/bin/sh\necho fp\n")
-        (self.path / "scripts/workflow/codex-p1-relay-pending.sh").write_text("#!/bin/sh\nexit 0\n")
+        (self.path / "scripts/workflow/codex-p1-relay-pending.sh").write_text("#!/bin/sh\necho 'relay-source-inventory=[]'\nexit 0\n")
         (self.path / "scripts/workflow/codex-p1-snapshot-retry.py").write_text(
             '#!/usr/bin/env bash\nscripts/codex-p1-gate.sh "$1" "$2"; rc=$?\n'
             'printf \'{"rc":%s,"title":"driver"}\\n\' "$rc" >"$CODEX_P1_VERDICT_REPORT"\nexit "$rc"\n')

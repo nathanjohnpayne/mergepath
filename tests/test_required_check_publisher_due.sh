@@ -160,7 +160,7 @@ printf '%s\n' "$out"
   || printf '{"rc":%s,"title":"Codex feedback gate (boundary double)"}\n' "$rc" >"$CODEX_P1_VERDICT_REPORT"
 exit "$rc"
 SH
-printf '#!/bin/sh\necho "no relay pending (boundary double)"\n' >"$TMP/work/scripts/workflow/codex-p1-relay-pending.sh"
+printf '#!/bin/sh\necho "no relay pending (boundary double)"\necho "relay-source-inventory=[]"\n' >"$TMP/work/scripts/workflow/codex-p1-relay-pending.sh"
 cat >"$TMP/work/scripts/review-feedback-surface-fingerprint.sh" <<'SH'
 #!/usr/bin/env bash
 # FP_CHURN_PR (#2689): this PR's feedback surface changes on every read.
@@ -194,6 +194,12 @@ while i < len(args):
     endpoint = a; i += 1
 fx = json.load(open(os.environ["FIXTURE"]))
 repo = os.environ["REPO"]
+def relay_late_started():
+    late = os.environ.get("RELAY_LATE_PR", "")
+    if not late:
+        return False
+    with open(os.environ["GATE_LOG"]) as gates:
+        return f"codex-p1-gate.sh\t{late}\n" in gates.read()
 if not (os.path.exists(os.environ.get("EXHAUST_FLAG", "/nonexistent"))
         and os.environ.get("RL_EXHAUST_WRITES") == "1" and endpoint != "rate_limit"):
     with open(os.environ["GH_LOG"], "a") as log:
@@ -285,10 +291,16 @@ elif method == "GET" and path == "/actions/workflows/codex-p1-gate.yml/runs":
     if os.environ.get("RELAY_RUNS_FAIL") == "1":
         sys.stderr.write("HTTP 502\n"); sys.exit(1)
     runs_for = fx.get("relay_runs", {}).get(fields.get("event", ""), [])
+    # #3041 audit: RELAY_LATE_PR gains a new source run once its Codex P1
+    # gate has run, as a review edit starting a handoff mid-evaluation would.
+    if relay_late_started():
+        runs_for = runs_for + fx.get("late_relay_runs", {}).get(fields.get("event", ""), [])
     body = {"total_count": len(runs_for), "workflow_runs": runs_for}
 elif method == "GET" and re.fullmatch(r"/issues/\d+/comments", path):
     n = path.split("/")[2]
     body = fx.get("comments", {}).get(n, [])
+    if relay_late_started() and os.environ.get("RELAY_LATE_MARKER") == "1":
+        body = body + fx.get("late_comments", {}).get(n, [])
     # #2690: CR_CHURN_PR's PR-comment surface gains an acknowledgement while
     # its CodeRabbit gate runs, so the fingerprint read after it differs.
     if os.environ.get("CR_CHURN_PR") == n and os.path.exists(os.path.join(os.environ["CR_RAN_DIR"], n)):
@@ -349,7 +361,10 @@ def runs(status="completed", concl="success", done="2026-10-14T02:58:00Z", base=
                         "completed_at": done, "details_url": "https://github.com/o/r/actions/runs/1/job/2"})
     return out
 def pr(n, upd="2026-10-14T02:50:00Z"):
-    return {"number": n, "head": {"sha": f"{n:040x}"}, "updated_at": upd}
+    # A same-repository head as GitHub reports it: the head repository is the
+    # base repository by id, and the author is readable (#3041 audit).
+    return {"number": n, "head": {"sha": f"{n:040x}", "repo": {"fork": False, "id": 1}}, "base": {"repo": {"id": 1}},
+            "user": {"login": "nathanjohnpayne"}, "updated_at": upd}
 newest_hold = runs(base=1000) + [{"name": c, "id": 2000 + k, "status": "in_progress", "conclusion": None,
                                   "completed_at": None, "details_url": f"https://github.com/o/r/runs/{2000 + k}"} for k, c in enumerate(CTX)]
 fx = {
@@ -1009,21 +1024,31 @@ check "missing fingerprint helper: each Codex P1 generation closes red, as the s
 python3 - "$TMP/fixture.json" "$TMP/fx-relay.json" <<'PY2'
 import json, sys
 fx = json.load(open(sys.argv[1]))
+# Same-repository heads carry the base repository's id (#3041 audit); a fork
+# carries its own, and a deleted fork has no head repository at all.
 def pr(n, fork, login):
-    return {"number": n, "head": {"sha": f"{n:040x}", "repo": {"fork": fork}}, "user": {"login": login},
+    head_repo = None if fork is None else {"fork": fork, "id": 2 if fork else 1}
+    return {"number": n, "head": {"sha": f"{n:040x}", "repo": head_repo}, "base": {"repo": {"id": 1}},
+            "user": {"login": login},
             "created_at": "2026-10-14T01:00:00Z", "updated_at": "2026-10-14T02:50:00Z"}
-fx["prs"] = [pr(21, True, "outside"), pr(22, False, "dependabot[bot]"), pr(23, True, "outside"), pr(24, False, "maintainer")]
+fx["prs"] = [pr(21, True, "outside"), pr(22, False, "dependabot[bot]"), pr(23, True, "outside"), pr(24, False, "maintainer"),
+             pr(25, None, "outside")]
 fx["relay_runs"] = {"pull_request": [{"id": 501, "display_title": "Codex P1 Gate relay-v1 PR #21"},
                                      {"id": 601, "display_title": "Codex P1 Gate relay-v1 PR #22"},
                                      {"id": 701, "display_title": "Codex P1 Gate relay-v1 PR #23"},
+                                     {"id": 801, "display_title": "Codex P1 Gate relay-v1 PR #25"},
                                      {"id": 901, "display_title": "Codex P1 Gate relay-v1 PR #210"}]}
 marker = "<!-- mergepath-feedback-archive-relay:v1 run=%d status=complete -->"
 fx["comments"] = {"22": [{"user": {"login": "github-actions[bot]"}, "body": marker % 601}],
                   "23": [{"user": {"login": "github-actions[bot]"}, "body": marker % 701, "unverified": True}]}
+# A handoff that starts while PR 22's Codex P1 gate evaluates, and (with
+# RELAY_LATE_MARKER=1) also completes before the post-evaluation scan.
+fx["late_relay_runs"] = {"pull_request": [{"id": 602, "display_title": "Codex P1 Gate relay-v1 PR #22"}]}
+fx["late_comments"] = {"22": [{"user": {"login": "github-actions[bot]"}, "body": marker % 602}]}
 json.dump(fx, open(sys.argv[2], "w"))
 PY2
 # shellcheck disable=SC2034  # read inside the eval'd assertions below
-H21=$(printf '%040x' 21) H22=$(printf '%040x' 22) H23=$(printf '%040x' 23) H24=$(printf '%040x' 24)
+H21=$(printf '%040x' 21) H22=$(printf '%040x' 22) H23=$(printf '%040x' 23) H24=$(printf '%040x' 24) H25=$(printf '%040x' 25)
 relay_reads() { grep -c 'actions/workflows/codex-p1-gate.yml/runs' "$TMP/gh.log" || true; }
 CASE_FIXTURE="$TMP/fx-relay.json" run_pass codex-relay workflow_run maintip schedule ""
 check "pending relay: the fork head is withheld red without a Codex P1 evaluation" \
@@ -1033,8 +1058,20 @@ check "verified relay: the Dependabot head is evaluated and cleared" \
 check "unverified relay marker: the fork head stays withheld" \
   eval '[ "$(codex_verdict "$H23")" = "1|failure|Codex P1 gate — archive preparation failed" ] && ! grep -q "^codex-p1-gate.sh	23$" "$TMP/gates.log"'
 check "same-repository head: evaluated, and no relay source scan is spent on it" \
-  eval '[ "$(codex_verdict "$H24")" = "1|success|Codex feedback gate (leased re-evaluation)" ] && [ "$(relay_reads)" = 12 ]'
+  eval '[ "$(codex_verdict "$H24")" = "1|success|Codex feedback gate (leased re-evaluation)" ] && [ "$(relay_reads)" = 20 ]'
+check "deleted fork (head.repo null): scanned like a fork and withheld while its relay is pending" \
+  eval '[ "$(codex_verdict "$H25")" = "1|failure|Codex P1 gate — archive preparation failed" ] && ! grep -q "^codex-p1-gate.sh	25$" "$TMP/gates.log"'
 check "a pending relay is not an infra error, as in the sweep" eval '[ "$RC" -eq 0 ]'
+# #3041 audit: a handoff that starts while PR 22's gate evaluates is pending
+# at the re-scan after the driver, so the clean verdict is not published.
+RELAY_LATE_PR=22 CASE_FIXTURE="$TMP/fx-relay.json" run_pass codex-relay-late workflow_run maintip schedule ""
+check "relay started during evaluation: the Dependabot head's clean verdict is withheld red" \
+  eval '[ "$(codex_verdict "$H22")" = "1|failure|Codex P1 gate — archive preparation failed" ] && grep -q "^codex-p1-gate.sh	22$" "$TMP/gates.log" && grep -q "still pending for source run(s) 602" "$TMP/out.log"'
+# ...and one that also completes before the re-scan changed the archive the
+# driver read: an infrastructure red, so the next pass evaluates afresh.
+RELAY_LATE_PR=22 RELAY_LATE_MARKER=1 CASE_FIXTURE="$TMP/fx-relay.json" run_pass codex-relay-late-done workflow_run maintip schedule ""
+check "relay started and completed during evaluation: changed inventory is an infra red, not a clearance" \
+  eval '[ "$(codex_verdict "$H22")" = "1|failure|Codex P1 gate — archive changed during evaluation" ] && [ "$RC" -ne 0 ]'
 RELAY_RUNS_FAIL=1 CASE_FIXTURE="$TMP/fx-relay.json" run_pass codex-relay-error workflow_run maintip schedule ""
 check "failed relay scan: every relay head is withheld red and the pass is an infra error" \
   eval '[ "$(codex_verdict "$H21")" = "1|failure|Codex P1 gate — archive preparation failed" ] && [ "$(codex_verdict "$H22")" = "1|failure|Codex P1 gate — archive preparation failed" ] && [ "$(codex_verdict "$H24")" = "1|success|Codex feedback gate (leased re-evaluation)" ] && [ "$RC" -ne 0 ] && grep -q "source run scan failed closed" "$TMP/out.log"'

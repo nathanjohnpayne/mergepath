@@ -940,17 +940,28 @@ jobs:
               continue
             fi
             if ! head_sha=$(jq -r '.head.sha' <<<"$pr_json") \
-              || ! is_fork=$(jq -r '.head.repo.fork // false' <<<"$pr_json") \
-              || ! pr_actor=$(jq -r '.user.login // ""' <<<"$pr_json") \
-              || ! pr_created_at=$(jq -r '.created_at // ""' <<<"$pr_json"); then
+              || ! same_repo=$(jq -r '
+                    if (.head.repo | type) == "object"
+                       and .head.repo.fork == false
+                       and (.head.repo.id | type) == "number"
+                       and (.base.repo.id | type) == "number"
+                       and .head.repo.id == .base.repo.id
+                    then "true" else "false" end' <<<"$pr_json") \
+              || ! pr_actor=$(jq -r 'if (.user.login | type) == "string" then .user.login else "" end' <<<"$pr_json") \
+              || ! pr_created_at=$(jq -r '.created_at // ""' <<<"$pr_json") \
+              || [ -z "$pr_actor" ]; then
               echo "::error::Could not parse PR #$PR response; cannot open a fail-closed lease"
               had_infra_error=1
               echo "::endgroup::"
               continue
             fi
-            requires_relay="$is_fork"
-            if [ "$pr_actor" = 'dependabot[bot]' ]; then
-              requires_relay=true
+            # The same predicate as scripts/workflow/codex-p1-relay-pending.sh:
+            # only a PR proven same-repository by head and base repository id,
+            # with a real `fork: false` flag and a non-Dependabot author, skips
+            # the relay scan. A deleted fork (`head.repo: null`) scans.
+            requires_relay=true
+            if [ "$same_repo" = true ] && [ "$pr_actor" != 'dependabot[bot]' ]; then
+              requires_relay=false
             fi
             if [ -z "$head_sha" ] || [ "$head_sha" = "null" ]; then
               echo "::error::Could not resolve head SHA for PR #$PR; cannot open a fail-closed lease"

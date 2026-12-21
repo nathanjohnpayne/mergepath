@@ -956,6 +956,7 @@ jobs:
               verdict_title="Codex P1 gate — fingerprint helper unavailable"
               return 0
             fi
+            local pre_inventory post_inventory relay_output post_relay_rc
             relay_rc=0
             output=$(scripts/workflow/codex-p1-relay-pending.sh "$REPO" "$pr" 2>&1) || relay_rc=$?
             if [ "$relay_rc" -ne 0 ]; then
@@ -964,6 +965,7 @@ jobs:
               verdict_title="Codex P1 gate — archive preparation failed"
               return 0
             fi
+            pre_inventory=$(printf '%s\n' "$output" | sed -n 's/^relay-source-inventory=//p' | tail -n 1)
             if ! report=$(mktemp); then
               output="Could not allocate the snapshot driver's verdict report; refusing clearance."
               rc=2
@@ -979,6 +981,30 @@ jobs:
               [ "$rc" -ge 2 ] || rc=2
             fi
             rm -f "$report"
+            # A clean verdict stands only on the archive the driver read. A
+            # fork or Dependabot review edit can start a new relay handoff
+            # while the driver retries, and the driver can stabilize on the
+            # edited feedback before the original finding is archived. So
+            # re-run the relay scan and require the same complete inventory:
+            # a pending relay is red, an unreadable scan or a changed or
+            # unreported inventory is an infrastructure red for a fresh pass.
+            if [ "$rc" -eq 0 ]; then
+              post_relay_rc=0
+              relay_output=$(scripts/workflow/codex-p1-relay-pending.sh "$REPO" "$pr" 2>&1) || post_relay_rc=$?
+              post_inventory=$(printf '%s\n' "$relay_output" | sed -n 's/^relay-source-inventory=//p' | tail -n 1)
+              if [ "$post_relay_rc" -ne 0 ]; then
+                output="$output
+          $relay_output"
+                rc=2
+                [ "$post_relay_rc" -ne 1 ] || rc=1
+                verdict_title="Codex P1 gate — archive preparation failed"
+              elif [ -z "$pre_inventory" ] || [ "$pre_inventory" != "$post_inventory" ]; then
+                output="$output
+          The feedback-archive relay inventory changed while the driver evaluated (before: ${pre_inventory:-unreported}; after: ${post_inventory:-unreported}); refusing clearance until a fresh evaluation."
+                rc=2
+                verdict_title="Codex P1 gate — archive changed during evaluation"
+              fi
+            fi
           }
           # cr_surface_fp <pr>: a copy of the function of the same name in
           # coderabbit-severity-gate.yml's scheduled sweep (#2690), whose
