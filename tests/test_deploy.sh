@@ -663,6 +663,33 @@ echo log >"$B28/public/firebase-debug.log"
 run_guard3 case28 "$B28"
 expect_g2 deployed case28 "builtin-ignores: .firebase/ cache and firebase-debug.log never refuse" '!hosting.site.cache' '!firebase-debug.log'
 
+# Case 29 (CodeRabbit on #3046): a class stays inside its path segment.
+# `credentials[!x]*.json` excludes dist/credentials-prod.json but must not
+# reach dist/credentials/service-account.json (negated class, and a range
+# spanning "/").
+B29="$WORKDIR/case29-class-segment"
+init_hosting_repo "$B29"
+mkdir -p "$B29/dist/credentials"
+echo k >"$B29/dist/credentials-prod.json"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials[!x]*.json","credentials[.-0]*.json"]}]}' >"$B29/firebase.json"
+git -C "$B29" commit --quiet -am "class ignore"
+run_guard3 case29 "$B29"
+expect_g2 deployed case29 "class-segment: credentials[!x]*.json still excludes credentials-prod.json" '!credentials-prod.json'
+echo k >"$B29/dist/credentials/service-account.json"
+run_guard3 case29b "$B29"
+expect_g2 refused case29b "class-segment-nested: neither a negated class nor a range spanning / reaches dist/credentials/service-account.json" 'dist/credentials/service-account.json' '!credentials-prod.json'
+
+# Case 30: a POSIX class makes a glob unusable here, so it is dropped and
+# what it would have excluded is checked (refuses), never silently skipped.
+B30="$WORKDIR/case30-posix-class"
+init_hosting_repo "$B30"
+mkdir -p "$B30/dist"
+echo k >"$B30/dist/credentials-prod.json"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials[[:punct:]]prod.json"]}]}' >"$B30/firebase.json"
+git -C "$B30" commit --quiet -am "posix class ignore"
+run_guard3 case30 "$B30"
+expect_g2 refused case30 "posix-class: a POSIX-class glob is dropped, so the credential it names is still checked" 'dist/credentials-prod.json'
+
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------

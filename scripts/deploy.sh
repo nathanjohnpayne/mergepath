@@ -219,9 +219,34 @@ hosting_targets() {
     const cfg = JSON.parse(out);
     const seg = (s) => s.split(/(\*+|\?|\[[^\]\/]+\])/).map((t) =>
       t.startsWith("*") ? "[^/]*" : t === "?" ? "[^/]"
-        : (t.length > 2 && t.startsWith("[") && t.endsWith("]"))
-          ? "[" + t.slice(1, -1).replace(/^!/, "^") + "]"
+        : (t.length > 2 && t.startsWith("[") && t.endsWith("]")) ? cls(t.slice(1, -1))
         : t.replace(/[.^$+(){}|[\]\\]/g, "\\$&")).join("");
+    // A class stays inside its path segment, as in the Hosting per-segment
+    // matcher: a negated class also excludes "/", and a range spanning "/"
+    // is split around it. A POSIX class ("[:punct:]" can mean "/") makes the
+    // whole glob unusable, and an unusable glob is dropped: files it would
+    // have excluded are checked instead, which can only refuse more.
+    function cls(body) {
+      if (body.includes("[:")) throw new Error("unusable");
+      let neg = false;
+      if (body[0] === "!" || body[0] === "^") { neg = true; body = body.slice(1); }
+      const esc = (c) => (c === "\\" || c === "]" || c === "^" || c === "-") ? "\\" + c : c;
+      let out = "";
+      for (let i = 0; i < body.length; i++) {
+        const a = body[i];
+        if (body[i + 1] === "-" && i + 2 < body.length) {
+          const b = body[i + 2]; i += 2;
+          const lo = a.charCodeAt(0), hi = b.charCodeAt(0);
+          if (lo <= 47 && 47 <= hi) {
+            if (lo <= 46) out += esc(a) + "-" + esc(".");
+            if (hi >= 48) out += esc("0") + "-" + esc(b);
+          } else out += esc(a) + "-" + esc(b);
+        } else if (a !== "/") out += esc(a);
+      }
+      if (neg) return "[^/" + out + "]";
+      if (out === "") throw new Error("unusable");
+      return "[" + out + "]";
+    }
     // Hosting always skips these, whatever the target configures.
     const builtin = [".firebase/*", "**/firebase-debug.log", "**/firebase-debug.*.log"];
     const ere = (glob) => {
@@ -242,7 +267,11 @@ hosting_targets() {
       const ignore = h.ignore ?? [];
       if (!Array.isArray(ignore) || ignore.some((g) => typeof g !== "string")) throw new Error("hosting.ignore is not a list of strings");
       console.log("P\t" + line(h.public));
-      for (const g of [...builtin, ...ignore]) console.log("I\t" + line(ere(g)));
+      for (const g of [...builtin, ...ignore]) {
+        let re;
+        try { re = ere(g); } catch (e) { if (e.message === "unusable") continue; throw e; }
+        console.log("I\t" + line(re));
+      }
     }
   '; then
     echo "Refusing to deploy: firebase.json could not be parsed, so the files Hosting would upload are unknown." >&2
