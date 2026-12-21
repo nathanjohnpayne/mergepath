@@ -448,6 +448,86 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Cases 13-18 (wave audit of 04d0c824): a clean `git status` must not hide a
+# file Hosting would upload. Each fixture is a feature-branch repo with a
+# firebase.json naming public/ (tracked source) and dist/ (build output), run
+# with --force so only guard 3 and the deployable-file check are in play.
+# ---------------------------------------------------------------------------
+init_hosting_repo() {  # <repo>
+  init_fixture_repo "$1"
+  printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist"}]}' >"$1/firebase.json"
+  printf '%s\n' '*.pem' '*.key' 'service-account.json' '.env*' 'dist/' >"$1/.gitignore"
+  mkdir -p "$1/public"
+  echo '<h1>hi</h1>' >"$1/public/index.html"
+  git -C "$1" add firebase.json .gitignore public/index.html
+  git -C "$1" commit --quiet -m "hosting"
+}
+run_guard3() {  # <tag> <repo> [env assignments...] -- sets G2_RC, as run_guard2 does
+  local tag="$1" repo="$2"; shift 2
+  : >"$WORKDIR/$tag.ofd"
+  set +e
+  (
+    cd "$repo" || exit 99
+    unset DEPLOY_ALLOW_DIRTY
+    env "$@" PATH="$STUB_DIR:$PATH" OFD_LOG="$WORKDIR/$tag.ofd" \
+      bash "$SCRIPT" --force --skip-cf-purge ${G3_SKIP_BUILD---skip-build}
+  ) >"$WORKDIR/$tag.out" 2>"$WORKDIR/$tag.err"
+  G2_RC=$?
+  set -e
+}
+
+# Case 13: status.showUntrackedFiles=no must not hide an untracked asset.
+B13="$WORKDIR/case13-untracked-hidden"
+init_hosting_repo "$B13"
+git -C "$B13" config status.showUntrackedFiles no
+echo 'draft' >"$B13/public/draft.html"
+run_guard3 case13 "$B13"
+expect_g2 refused case13 "untracked-hidden: an untracked public/ file refuses even with status.showUntrackedFiles=no" \
+  'working tree is dirty' 'public/draft.html'
+
+# Case 14: an ignored credential under a tracked public/ directory refuses.
+B14="$WORKDIR/case14-ignored-public"
+init_hosting_repo "$B14"
+echo 'secret' >"$B14/public/service-account.json"
+run_guard3 case14 "$B14"
+expect_g2 refused case14 "ignored-public: an ignored service-account.json under public/ refuses" \
+  'ignored files sit in a Hosting public directory (before the build)' 'public/service-account.json'
+
+# Case 15: build output under an ignored dist/ deploys; a key there refuses.
+B15="$WORKDIR/case15-build-output"
+init_hosting_repo "$B15"
+mkdir -p "$B15/dist"
+echo '<h1>built</h1>' >"$B15/dist/index.html"
+run_guard3 case15 "$B15"
+expect_g2 deployed case15 "build-output: ordinary ignored build output under dist/ deploys" \
+  '!ignored files sit in a Hosting public directory'
+echo 'key' >"$B15/dist/server.key"
+run_guard3 case15b "$B15"
+expect_g2 refused case15b "build-output-key: a credential-shaped file under dist/ refuses" \
+  'ignored files sit in a Hosting public directory' 'dist/server.key' '!dist/index.html'
+
+# Case 16: the build itself can place a file Hosting would upload.
+B16="$WORKDIR/case16-after-build"
+init_hosting_repo "$B16"
+G3_SKIP_BUILD="" run_guard3 case16 "$B16" BUILD_CMD='mkdir -p dist && echo k=v >dist/.env.production'
+expect_g2 refused case16 "after-build: a credential the build wrote into dist/ refuses before the deploy" \
+  'ignored files sit in a Hosting public directory (after the build)' 'dist/.env.production'
+
+# Case 17: DEPLOY_ALLOW_DIRTY=1 is the break-glass for this check too.
+run_guard3 case17 "$B14" DEPLOY_ALLOW_DIRTY=1
+expect_g2 deployed case17 "ignored-allow-dirty: DEPLOY_ALLOW_DIRTY=1 deploys with a logged banner" \
+  'DEPLOY_ALLOW_DIRTY=1: deploying with ignored files Hosting will upload' 'public/service-account.json'
+
+# Case 18: an unparseable firebase.json refuses; the upload set is unknown.
+B18="$WORKDIR/case18-bad-firebase-json"
+init_hosting_repo "$B18"
+echo '{not json' >"$B18/firebase.json"
+git -C "$B18" commit --quiet -am "break firebase.json"
+run_guard3 case18 "$B18"
+expect_g2 refused case18 "bad-firebase-json: an unparseable firebase.json refuses" \
+  'firebase.json could not be parsed'
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo

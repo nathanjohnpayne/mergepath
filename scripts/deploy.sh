@@ -8,7 +8,7 @@ set -euo pipefail
 #   2. Local `HEAD` is exactly `origin/main`: neither behind it nor
 #      ahead of it (unpushed commits), and `origin/main` was fetched
 #      and exists. A failed fetch or a missing `origin/main` refuses.
-#   3. The working tree is clean (no modified or staged paths).
+#   3. The working tree is clean, and no ignored file sits where Hosting uploads.
 #
 # These three guards together prevent the stale-worktree class of deploy
 # (documented in https://github.com/nathanjohnpayne/mergepath/issues/77):
@@ -38,7 +38,8 @@ set -euo pipefail
 #   CF_API_TOKEN         Cloudflare API token with Purge Cache permission.
 #                        Typical source: 1Password (op read ...).
 #   CF_ZONE_ID           Cloudflare zone ID for the project domain.
-#   DEPLOY_ALLOW_DIRTY   Set to "1" to bypass the clean-working-tree guard.
+#   DEPLOY_ALLOW_DIRTY   Set to "1" to bypass the clean-working-tree guard
+#                        and the deployable-file check that goes with it.
 #                        Break-glass only — never set during routine deploys.
 #                        See DEPLOYMENT.md § Deploy guards.
 #
@@ -152,17 +153,89 @@ fi
 
 # Guard 3: working tree must be clean
 #
-# `git status --porcelain` prints one line per modified, staged, or
-# untracked path and is empty when the worktree matches HEAD with the
-# index. Deploying from a dirty tree silently ships whatever the
+# `git status --porcelain --untracked-files=all` prints one line per
+# modified, staged, or untracked path and is empty when the worktree
+# matches HEAD with the index. `--untracked-files=all` is explicit because a
+# local `status.showUntrackedFiles=no` would otherwise hide new files that
+# Hosting uploads. Deploying from a dirty tree silently ships whatever the
 # in-progress edits compile to — that diverges from the merged-on-main
 # state that reviewers signed off on (same failure class as #77).
+#
+# A clean status still lists no IGNORED file, and Hosting uploads whatever
+# its public directory holds, ignored or not: a `service-account.json`,
+# `*.pem` or `.env` the repository ignores, dropped under `public/`, passes
+# `git status` and ships (wave audit of 04d0c824). So the Hosting public
+# directories named in firebase.json are checked too:
+#   * a directory with tracked files is source, reviewed file by file, so
+#     ANY ignored file inside it refuses;
+#   * a directory with no tracked files is build output, ignored by design,
+#     so only credential-shaped names refuse. It is checked again after the
+#     build, which is what fills it.
 #
 # Break-glass override: DEPLOY_ALLOW_DIRTY=1 (env var, not a flag, so
 # `--force` doesn't accidentally subsume this guard — keeping the
 # override deliberate and audit-greppable). Logged with a clear ⚠️
 # trail when used.
-DIRTY="$(git status --porcelain)"
+
+# hosting_public_dirs: the `public` directory of every Hosting target in
+# firebase.json, one per line. No firebase.json, no Hosting, nothing printed.
+# An unreadable firebase.json fails closed: the upload set is unknown.
+hosting_public_dirs() {
+  [[ -f firebase.json ]] || return 0
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "Refusing to deploy: jq is required to read the Hosting public directories from firebase.json." >&2
+    exit 1
+  fi
+  if ! jq -r '[.hosting // empty] | flatten | .[] | .public // empty' firebase.json; then
+    echo "Refusing to deploy: firebase.json could not be parsed, so the files Hosting would upload are unknown." >&2
+    exit 1
+  fi
+}
+
+# undeployable_files: ignored files a Hosting public directory would
+# upload, one per line (see above for which).
+undeployable_files() {
+  local dir dirs
+  # Read the directories first: an exit inside a process substitution would
+  # not stop the loop, so an unreadable firebase.json must fail here.
+  dirs="$(hosting_public_dirs)" || exit 1
+  while IFS= read -r dir; do
+    [[ -n "$dir" && -d "$dir" ]] || continue
+    if [[ -n "$(git ls-files -- "$dir" | head -n 1)" ]]; then
+      git ls-files --others --ignored --exclude-standard -- "$dir"
+    else
+      git ls-files --others --ignored --exclude-standard -- "$dir" \
+        | grep -E '(^|/)(\.env(\..*)?|[^/]*\.(pem|key|p12|pfx)|[^/]*service[-_]account[^/]*\.json|[^/]*credentials[^/]*\.json)$' || true
+    fi
+  done <<<"$dirs"
+}
+
+# refuse_undeployable <phase>: refuse (or, under DEPLOY_ALLOW_DIRTY=1, warn)
+# when undeployable_files lists anything.
+refuse_undeployable() {
+  local found
+  found="$(undeployable_files)" || exit 1
+  [[ -n "$found" ]] || return 0
+  if [[ "${DEPLOY_ALLOW_DIRTY:-0}" == "1" ]]; then
+    echo "⚠️  DEPLOY_ALLOW_DIRTY=1: deploying with ignored files Hosting will upload ($1):" >&2
+    printf '%s\n' "$found" >&2
+    return 0
+  fi
+  cat >&2 <<EOF
+Refusing to deploy: ignored files sit in a Hosting public directory ($1).
+
+Hosting uploads every file there, ignored or not:
+$found
+
+Remove them (a credential never belongs under a deployed directory) so the
+deploy reflects only the reviewed tree.
+
+To override (break-glass only): DEPLOY_ALLOW_DIRTY=1 scripts/deploy.sh
+EOF
+  exit 1
+}
+
+DIRTY="$(git status --porcelain --untracked-files=all)"
 if [[ -n "$DIRTY" ]]; then
   if [[ "${DEPLOY_ALLOW_DIRTY:-0}" == "1" ]]; then
     echo "⚠️  DEPLOY_ALLOW_DIRTY=1: deploying with uncommitted changes:" >&2
@@ -183,6 +256,7 @@ EOF
     exit 1
   fi
 fi
+refuse_undeployable "before the build"
 
 # Step 1: Build
 if [[ "$BUILD_SKIP" == "true" ]]; then
@@ -207,6 +281,8 @@ else
   # would only surface tee's exit code. Strict-bash closes both.
   bash -euo pipefail -c -- "$BUILD_CMD"
 fi
+# The build fills build-output directories; check them as Hosting will see them.
+refuse_undeployable "after the build"
 
 # Step 2: Deploy
 echo ">> Deploying via op-firebase-deploy"
