@@ -22,9 +22,13 @@
 # that needs `actions: write`, which the publisher does not hold, and it
 # never clears anything either way.
 #
-# Exit 0: no relay holds this PR (a same-repository PR whose author is not
-#         Dependabot, or every bound source run has a verified terminal
-#         marker).
+# Exit 0: no relay holds this PR (a PR proven same-repository by head and
+#         base repository id, with a real `fork: false` flag and a readable
+#         author that is not Dependabot; or every bound source run has a
+#         verified terminal marker). The last stdout line is
+#         `relay-source-inventory=<sorted JSON array of bound source run ids>`
+#         (`[]` when no relay applies), for a caller to compare across an
+#         evaluation.
 # Exit 1: a bound source run still awaits its relay; withhold clearance.
 # Exit 2: the PR, the scan or the marker verification could not be read or
 #         exceeded its bound; withhold clearance (fail closed).
@@ -46,18 +50,31 @@ if ! pr_json=$(gh api "repos/$REPO/pulls/$PR"); then
   echo "Could not read PR #$PR to decide whether its archive relay is required." >&2
   exit 2
 fi
-if ! is_fork=$(jq -r '.head.repo.fork // false' <<<"$pr_json") \
-    || ! pr_actor=$(jq -r '.user.login // ""' <<<"$pr_json") \
+# Skipping the scan needs POSITIVE proof that the PR is a same-repository,
+# non-Dependabot PR. A head repository that is gone (a deleted fork reads as
+# `head.repo: null`), a fork flag that is not a real boolean, or a head that
+# cannot be shown to be the base repository by id all scan; the scan is what
+# decides, and a PR with no bound source run still exits 0 there. An author
+# that cannot be read is not evidence of anything, so it fails closed.
+if ! same_repo=$(jq -r '
+      if (.head.repo | type) == "object"
+         and .head.repo.fork == false
+         and (.head.repo.id | type) == "number"
+         and (.base.repo.id | type) == "number"
+         and .head.repo.id == .base.repo.id
+      then "true" else "false" end' <<<"$pr_json") \
+    || ! pr_actor=$(jq -r 'if (.user.login | type) == "string" then .user.login else "" end' <<<"$pr_json") \
     || ! pr_created_at=$(jq -r '.created_at // ""' <<<"$pr_json"); then
   echo "Could not parse PR #$PR to decide whether its archive relay is required." >&2
   exit 2
 fi
-requires_relay="$is_fork"
-if [ "$pr_actor" = 'dependabot[bot]' ]; then
-  requires_relay=true
+if [ -z "$pr_actor" ]; then
+  echo "PR #$PR has no readable author, so whether its archive relay applies cannot be decided." >&2
+  exit 2
 fi
-if [ "$requires_relay" != true ]; then
+if [ "$same_repo" = true ] && [ "$pr_actor" != 'dependabot[bot]' ]; then
   echo "PR #$PR is a same-repository, non-Dependabot PR; no archive relay applies."
+  echo "relay-source-inventory=[]"
   exit 0
 fi
 
@@ -200,4 +217,9 @@ if [ "$pending_runs" != '[]' ]; then
   exit 1
 fi
 echo "Every bound read-only source run on PR #$PR has a verified terminal relay marker."
+# The inventory this pass judged: the sorted bound source runs. A caller that
+# evaluates feedback after this scan runs it again afterwards and compares
+# these lines, because a handoff that starts, or completes, while it evaluates
+# changes the archive it read (#3041 records the sweep's copy).
+echo "relay-source-inventory=$(jq -c 'unique' <<<"$source_runs")"
 exit 0

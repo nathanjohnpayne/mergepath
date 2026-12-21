@@ -464,9 +464,12 @@ if [[ "$endpoint" =~ ^repos/[^/]+/[^/]+/pulls/([0-9]+)$ ]]; then
   if [[ " $* " == *" --jq "* ]]; then
     echo "$sha"
   else
-    fork=false
-    if [ "${SWEEP_MODE:-stable}" = relay-fork ] && [ "$pr" = 1 ]; then fork=true; fi
-    jq -cn --arg sha "$sha" --argjson fork "$fork" --arg created "$pr_created" '{head:{sha:$sha,repo:{fork:$fork}},user:{login:"owner"},created_at:$created}'
+    # Same-repository heads carry the base repository's id; a fork carries
+    # its own, and a deleted fork has no head repository at all (#3041).
+    head_repo='{"fork":false,"id":1}'
+    if [ "${SWEEP_MODE:-stable}" = relay-fork ] && [ "$pr" = 1 ]; then head_repo='{"fork":true,"id":2}'; fi
+    if [ "${SWEEP_MODE:-stable}" = relay-deleted-fork ] && [ "$pr" = 1 ]; then head_repo=null; fi
+    jq -cn --arg sha "$sha" --argjson head_repo "$head_repo" --arg created "$pr_created" '{head:{sha:$sha,repo:$head_repo},base:{repo:{id:1}},user:{login:"owner"},created_at:$created}'
   fi
   exit 0
 fi
@@ -642,6 +645,41 @@ SH
     pass "relay $relay_mode inventory yields its verdict and continues the sweep"
   fi
 done
+
+# A deleted fork reads as `head.repo: null`. It must not pass as a
+# same-repository PR: the sweep scans its relay sources and holds it while a
+# bound source run is still pending, exactly like a live fork (#3041 audit).
+dir="$TMP/sweep-relay-deleted-fork"
+make_sweep_fixture "$dir"
+mkdir -p "$dir/scripts/workflow"
+cp "$ROOT/scripts/workflow/verified-relay-markers.py" "$dir/scripts/workflow/"
+cat > "$dir/scripts/workflow/feedback-archive-relay-source.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+jq -c '{requires_relay:true,source_run_id:.id}'
+SH
+chmod +x "$dir/scripts/workflow/feedback-archive-relay-source.sh"
+cat > "$dir/bin/date" <<'SH'
+#!/usr/bin/env bash
+case "${@: -1}" in
+  +%s) echo 1767225600 ;;
+  +%Y-%m-%dT%H:%M:%SZ) echo 2026-01-01T00:00:00Z ;;
+  *) exit 92 ;;
+esac
+SH
+chmod +x "$dir/bin/date"
+rc=$(run_sweep "$dir" relay-deleted-fork stable pending)
+if [ "$rc" -ne 0 ]; then
+  fail "deleted-fork pending relay is not an infrastructure error" "sweep exited $rc"
+elif ! grep -Fxq 'close lease-1 failure' "$dir/mutations.log" \
+  || grep -Fxq 'gate 1' "$dir/gate.log" \
+  || ! grep -Fq 'relay is still pending' "$dir/summary-lease-1.log"; then
+  fail "a deleted-fork head (head.repo null) is scanned and held while its relay is pending" "$(cat "$dir/mutations.log")"
+elif ! grep -Fxq 'close lease-2 success' "$dir/mutations.log"; then
+  fail "deleted-fork relay preserves later PR evaluation"
+else
+  pass "a deleted-fork head (head.repo null) is scanned and held while its relay is pending"
+fi
 
 # #2907: a relay that ended without a terminal marker (its own failure path
 # could not post `status=failed`) is re-run by the sweep, which still holds
