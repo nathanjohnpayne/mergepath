@@ -171,43 +171,97 @@ fi
 #   * a directory with no tracked files is build output, ignored by design,
 #     so only credential-shaped names refuse. It is checked again after the
 #     build, which is what fills it.
+# Files the target's own Hosting `ignore` globs exclude are never uploaded,
+# so they are skipped (Codex and CodeRabbit on #3046).
 #
 # Break-glass override: DEPLOY_ALLOW_DIRTY=1 (env var, not a flag, so
 # `--force` doesn't accidentally subsume this guard — keeping the
 # override deliberate and audit-greppable). Logged with a clear ⚠️
 # trail when used.
 
-# hosting_public_dirs: the `public` directory of every Hosting target in
-# firebase.json, one per line. No firebase.json, no Hosting, nothing printed.
-# An unreadable firebase.json fails closed: the upload set is unknown.
-hosting_public_dirs() {
+# hosting_targets: one compact JSON object per Hosting target in
+# firebase.json, `{"public": "<dir>", "ignore": ["<ERE>", ...]}`. No
+# firebase.json, no Hosting, nothing printed. firebase.json is read the way
+# the Firebase CLI reads it (cjson: `//` and `/* */` comments allowed), and
+# each target's `ignore` globs become anchored EREs over paths relative to its
+# public directory (`**/` any depth, `*` and `?` within one segment), since
+# Hosting never uploads what they match. Anything that cannot be read fails
+# closed: the upload set is unknown.
+hosting_targets() {
   [[ -f firebase.json ]] || return 0
-  if ! command -v jq >/dev/null 2>&1; then
-    echo "Refusing to deploy: jq is required to read the Hosting public directories from firebase.json." >&2
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Refusing to deploy: node (which the Firebase CLI runs on) is required to read the Hosting public directories from firebase.json." >&2
     exit 1
   fi
-  if ! jq -r '[.hosting // empty] | flatten | .[] | .public // empty' firebase.json; then
+  if ! node -e '
+    const fs = require("fs");
+    const src = fs.readFileSync("firebase.json", "utf8");
+    let out = "", i = 0, inStr = false;
+    while (i < src.length) {
+      const c = src[i], n = src[i + 1];
+      if (inStr) {
+        out += c;
+        if (c === "\\") { out += n ?? ""; i += 2; continue; }
+        if (c === "\"") inStr = false;
+        i++;
+      } else if (c === "\"") { inStr = true; out += c; i++; }
+      else if (c === "/" && n === "/") { while (i < src.length && src[i] !== "\n") i++; }
+      else if (c === "/" && n === "*") {
+        const close = src.indexOf("*/", i + 2);
+        if (close < 0) throw new Error("unterminated comment");
+        i = close + 2;
+      } else { out += c; i++; }
+    }
+    const cfg = JSON.parse(out);
+    const ere = (glob) => "^" + glob.split(/(\*\*\/|\*\*|\*|\?)/).map((t) =>
+      t === "**/" ? "(.*/)?" : t === "**" ? ".*" : t === "*" ? "[^/]*" : t === "?" ? "[^/]"
+        : t.replace(/[.^$+(){}|[\]\\]/g, "\\$&")).join("") + "$";
+    for (const h of [].concat(cfg.hosting ?? [])) {
+      if (h === null || typeof h !== "object") throw new Error("hosting entry is not an object");
+      if (h.public === undefined) continue;
+      if (typeof h.public !== "string") throw new Error("hosting.public is not a string");
+      const ignore = h.ignore ?? [];
+      if (!Array.isArray(ignore) || ignore.some((g) => typeof g !== "string")) throw new Error("hosting.ignore is not a list of strings");
+      console.log(JSON.stringify({ public: h.public, ignore: ignore.map(ere) }));
+    }
+  '; then
     echo "Refusing to deploy: firebase.json could not be parsed, so the files Hosting would upload are unknown." >&2
     exit 1
   fi
 }
 
-# undeployable_files: ignored files a Hosting public directory would
-# upload, one per line (see above for which).
+# undeployable_files: ignored files a Hosting public directory would upload,
+# one per line (see above for which). Paths are read NUL-delimited and
+# verbatim (`-z`), because Git otherwise quotes unusual names and a quoted
+# name would slip past the credential-name match.
 undeployable_files() {
-  local dir dirs
-  # Read the directories first: an exit inside a process substitution would
-  # not stop the loop, so an unreadable firebase.json must fail here.
-  dirs="$(hosting_public_dirs)" || exit 1
-  while IFS= read -r dir; do
-    [[ -n "$dir" && -d "$dir" ]] || continue
-    if [[ -n "$(git ls-files -- "$dir" | head -n 1)" ]]; then
-      git ls-files --others --ignored --exclude-standard -- "$dir"
-    else
-      git ls-files --others --ignored --exclude-standard -- "$dir" \
-        | grep -E '(^|/)(\.env(\..*)?|[^/]*\.(pem|key|p12|pfx)|[^/]*service[-_]account[^/]*\.json|[^/]*credentials[^/]*\.json)$' || true
-    fi
-  done <<<"$dirs"
+  local targets target dir re list rel name source
+  local -a ignore
+  targets="$(hosting_targets)" || exit 1
+  list="$(mktemp)"
+  while IFS= read -r target; do
+    [[ -n "$target" ]] || continue
+    dir="$(jq -r '.public' <<<"$target")" || exit 1
+    dir="${dir#./}"; dir="${dir%/}"; [[ -n "$dir" ]] || dir=.
+    [[ -d "$dir" ]] || continue
+    ignore=()
+    while IFS= read -r re; do ignore+=("$re"); done < <(jq -r '.ignore[]' <<<"$target")
+    source=false
+    [[ -z "$(git ls-files -- "$dir" | head -n 1)" ]] || source=true
+    git ls-files -z --others --ignored --exclude-standard -- "$dir" >"$list" || { rm -f "$list"; exit 1; }
+    while IFS= read -r -d '' rel; do
+      [[ "$dir" == . ]] || rel="${rel#"$dir"/}"
+      for re in ${ignore[@]+"${ignore[@]}"}; do
+        [[ "$rel" =~ $re ]] && continue 2
+      done
+      name="${rel##*/}"
+      if [[ "$source" == true ]] || \
+         [[ "$name" =~ ^(\.env.*|.*\.(pem|key|p12|pfx)|.*service[-_]account.*\.json|.*credentials.*\.json)$ ]]; then
+        if [[ "$dir" == . ]]; then printf '%s\n' "$rel"; else printf '%s/%s\n' "$dir" "$rel"; fi
+      fi
+    done <"$list"
+  done <<<"$targets"
+  rm -f "$list"
 }
 
 # refuse_undeployable <phase>: refuse (or, under DEPLOY_ALLOW_DIRTY=1, warn)

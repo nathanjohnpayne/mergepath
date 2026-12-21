@@ -527,6 +527,59 @@ run_guard3 case18 "$B18"
 expect_g2 refused case18 "bad-firebase-json: an unparseable firebase.json refuses" \
   'firebase.json could not be parsed'
 
+# Cases 19-22 (Codex and CodeRabbit on #3046).
+# Case 19: firebase.json is read as the Firebase CLI reads it (cjson), so a
+# commented configuration deploys; the comment's slashes inside a string stay.
+B19="$WORKDIR/case19-commented-json"
+init_hosting_repo "$B19"
+cat >"$B19/firebase.json" <<'JSON'
+{
+  // Hosting site
+  "hosting": [ /* the static site */ {"target": "site", "public": "public", "headers": [{"source": "//cdn/**", "headers": []}]},
+               {"target": "app", "public": "dist"} ]
+}
+JSON
+git -C "$B19" commit --quiet -am "comment firebase.json"
+run_guard3 case19 "$B19"
+expect_g2 deployed case19 "commented-json: a firebase.json with comments deploys" '!could not be parsed'
+echo 'secret' >"$B19/public/service-account.json"
+run_guard3 case19b "$B19"
+expect_g2 refused case19b "commented-json-still-checked: the commented configuration's public/ is still checked" 'public/service-account.json'
+
+# Case 20: a file the target's Hosting `ignore` excludes is never uploaded,
+# so it does not refuse; without that ignore it does.
+B20="$WORKDIR/case20-hosting-ignore"
+init_hosting_repo "$B20"
+printf '%s\n' '.DS_Store' >>"$B20/.gitignore"
+git -C "$B20" commit --quiet -am "ignore .DS_Store"
+touch "$B20/public/.DS_Store"
+run_guard3 case20 "$B20"
+expect_g2 refused case20 "hosting-ignore-absent: an ignored public/.DS_Store refuses when Hosting would upload it" 'public/.DS_Store'
+printf '%s\n' '{"hosting":[{"target":"site","public":"public","ignore":["firebase.json","**/.*","**/node_modules/**"]},{"target":"app","public":"dist"}]}' >"$B20/firebase.json"
+git -C "$B20" commit --quiet -am "hosting ignore"
+run_guard3 case20b "$B20"
+expect_g2 deployed case20b "hosting-ignore: a file the target's ignore globs exclude does not refuse" '!public/.DS_Store'
+echo 'secret' >"$B20/public/service-account.json"
+run_guard3 case20c "$B20"
+expect_g2 refused case20c "hosting-ignore-narrow: the ignore globs exclude only what they match" 'public/service-account.json' '!public/.DS_Store'
+
+# Case 21: Git quotes unusual names unless -z; a credential with a non-ASCII
+# name under build output must still be matched.
+B21="$WORKDIR/case21-quoted-path"
+init_hosting_repo "$B21"
+mkdir -p "$B21/dist/café"
+echo 'key' >"$B21/dist/café/clé.key"
+run_guard3 case21 "$B21"
+expect_g2 refused case21 "quoted-path: a non-ASCII credential name under dist/ refuses" 'dist/café/clé.key'
+
+# Case 22: the documented `.env*` covers names like .envrc.
+B22="$WORKDIR/case22-envrc"
+init_hosting_repo "$B22"
+mkdir -p "$B22/dist"
+echo 'export X=1' >"$B22/dist/.envrc"
+run_guard3 case22 "$B22"
+expect_g2 refused case22 "envrc: dist/.envrc matches the documented .env* pattern" 'dist/.envrc'
+
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
