@@ -293,9 +293,10 @@ undeployable_files() {
     # directory symlink would hide what it points to from both scans. Each
     # one is reported (CodeRabbit and Codex on #3046; #3050).
     local link
+    find "$dir" -type l -print0 >"$list" || { rm -f "$list"; echo "Refusing to deploy: could not list symlinks under $dir." >&2; exit 1; }
     while IFS= read -r -d '' link; do
-      [[ -d "$link" ]] && printf '%s (directory symlink)\n' "${link#./}"
-    done < <(find "$dir" -type l -print0) || { rm -f "$list"; exit 1; }
+      if [[ -d "$link" ]]; then printf '%s (directory symlink)\n' "${link#./}"; fi
+    done <"$list"
     # A failed read must not downgrade a source directory to build output.
     tracked="$(git ls-files -- "$dir")" || { rm -f "$list"; exit 1; }
     source=false

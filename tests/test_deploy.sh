@@ -712,8 +712,8 @@ G3_FORWARD="--public=dist" run_guard3 case32d "$B32" DEPLOY_ALLOW_DIRTY=1
 expect_g2 deployed case32d "forwarded-override-break-glass: DEPLOY_ALLOW_DIRTY=1 deploys with a banner" "deploying with '--public=dist'"
 
 # Case 33 (CodeRabbit and Codex on #3046, #3050): a directory symlink in a
-# Hosting directory refuses, since Hosting follows it and git does not. A
-# file symlink is listed by git as usual and needs no special case.
+# Hosting directory refuses, since Hosting follows it and git does not. A file
+# symlink is listed by git as usual and must neither refuse nor end the scan.
 B33="$WORKDIR/case33-dir-symlink"
 init_hosting_repo "$B33"
 mkdir -p "$B33/private"
@@ -726,6 +726,23 @@ run_guard3 case33 "$B33"
 expect_g2 refused case33 "dir-symlink: a tracked directory symlink in public/ refuses" 'public/assets (directory symlink)'
 run_guard3 case33b "$B33" DEPLOY_ALLOW_DIRTY=1
 expect_g2 deployed case33b "dir-symlink-break-glass: DEPLOY_ALLOW_DIRTY=1 deploys and lists it" 'public/assets (directory symlink)'
+
+# Case 34 (CodeRabbit on #3046): a file symlink alone deploys; listed after a
+# directory symlink, it does not hide the refusal.
+B34="$WORKDIR/case34-file-symlink"
+init_hosting_repo "$B34"
+ln -s index.html "$B34/public/zz-alias.html"
+git -C "$B34" add public/zz-alias.html
+git -C "$B34" commit --quiet -m "file symlink"
+run_guard3 case34 "$B34"
+expect_g2 deployed case34 "file-symlink: a file symlink in public/ deploys" '!directory symlink'
+mkdir -p "$B34/private"
+printf '%s\n' 'private/' >>"$B34/.gitignore"
+ln -s ../private "$B34/public/aa-assets"
+git -C "$B34" add public/aa-assets .gitignore
+git -C "$B34" commit --quiet -m "dir symlink beside file symlink"
+run_guard3 case34b "$B34"
+expect_g2 refused case34b "file-and-dir-symlink: a directory symlink still refuses beside a file symlink" 'public/aa-assets (directory symlink)'
 
 # ---------------------------------------------------------------------------
 # Summary
