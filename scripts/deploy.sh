@@ -289,6 +289,13 @@ undeployable_files() {
     [[ -d "$dir" ]] || continue
     ignore=()
     while IFS= read -r re; do [[ -n "$re" ]] && ignore+=("$re"); done <<<"${ignores[$i]}"
+    # Hosting follows symlinks when it lists files, and git does not, so a
+    # directory symlink would hide what it points to from both scans. Each
+    # one is reported (CodeRabbit and Codex on #3046; #3050).
+    local link
+    while IFS= read -r -d '' link; do
+      [[ -d "$link" ]] && printf '%s (directory symlink)\n' "${link#./}"
+    done < <(find "$dir" -type l -print0) || { rm -f "$list"; exit 1; }
     # A failed read must not downgrade a source directory to build output.
     tracked="$(git ls-files -- "$dir")" || { rm -f "$list"; exit 1; }
     source=false
@@ -322,14 +329,14 @@ refuse_undeployable() {
   found="$(undeployable_files)" || exit 1
   [[ -n "$found" ]] || return 0
   if [[ "${DEPLOY_ALLOW_DIRTY:-0}" == "1" ]]; then
-    echo "⚠️  DEPLOY_ALLOW_DIRTY=1: deploying with untracked or ignored files Hosting will upload ($1):" >&2
+    echo "⚠️  DEPLOY_ALLOW_DIRTY=1: deploying with files and symlinks guard 3 flagged in a Hosting public directory ($1); this is what the guard detected, not the full upload set:" >&2
     printf '%s\n' "$found" >&2
     return 0
   fi
   cat >&2 <<EOF
-Refusing to deploy: untracked or ignored files sit in a Hosting public directory ($1).
+Refusing to deploy: untracked or ignored files, or directory symlinks, sit in a Hosting public directory ($1).
 
-Hosting uploads every file there, ignored or not:
+Hosting uploads every file there, ignored or not, and follows symlinks:
 $found
 
 Remove them (a credential never belongs under a deployed directory) so the

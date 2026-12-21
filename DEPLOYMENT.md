@@ -557,7 +557,7 @@ Guards 1 and 2 are bypassed with `--force`. Guard 3 is bypassed by the dedicated
 DEPLOY_ALLOW_DIRTY=1 scripts/deploy.sh
 ```
 
-`DEPLOY_ALLOW_DIRTY=1` also bypasses the ignored-file check. When the override is used, the script logs the dirty paths (and any ignored files Hosting will upload) to stderr under a `⚠️  DEPLOY_ALLOW_DIRTY=1` banner so the deviation is visible in the deploy transcript. Never use `--force` or `DEPLOY_ALLOW_DIRTY=1` during routine deploys.
+`DEPLOY_ALLOW_DIRTY=1` also bypasses the ignored-file, forwarded-override and directory-symlink checks. When the override is used, the script logs what those checks detected (the dirty paths, the files and symlinks they flagged, the forwarded option) to stderr under a `⚠️  DEPLOY_ALLOW_DIRTY=1` banner so the deviation is visible in the deploy transcript. That is what the guard detected, not the complete upload set: for example, it does not list ordinary build output, or what an overridden `--config` or `--public` would upload. Never use `--force` or `DEPLOY_ALLOW_DIRTY=1` during routine deploys.
 
 In the legacy wrapper, Cloudflare cache purge runs when `CF_API_TOKEN` and `CF_ZONE_ID` are set in the environment. Historically, `CF_API_TOKEN` was sourced by `scripts/op-preflight.sh --mode deploy` from the shared "All Domains — Cache Purge API token" 1Password item; this mode is not an approved deployment setup because cache hits can also export review PATs. Do not load it before or during a candidate build; `--mode all` is not a deployment setup. `CF_ZONE_ID` is per-repo, and without both variables the purge step no-ops with a clear log line.
 

@@ -491,7 +491,7 @@ init_hosting_repo "$B14"
 echo 'secret' >"$B14/public/service-account.json"
 run_guard3 case14 "$B14"
 expect_g2 refused case14 "ignored-public: an ignored service-account.json under public/ refuses" \
-  'ignored files sit in a Hosting public directory (before the build)' 'public/service-account.json'
+  'or directory symlinks, sit in a Hosting public directory (before the build)' 'public/service-account.json'
 
 # Case 15: build output under an ignored dist/ deploys; a key there refuses.
 B15="$WORKDIR/case15-build-output"
@@ -504,19 +504,19 @@ expect_g2 deployed case15 "build-output: ordinary ignored build output under dis
 echo 'key' >"$B15/dist/server.key"
 run_guard3 case15b "$B15"
 expect_g2 refused case15b "build-output-key: a credential-shaped file under dist/ refuses" \
-  'ignored files sit in a Hosting public directory' 'dist/server.key' '!dist/index.html'
+  'or directory symlinks, sit in a Hosting public directory' 'dist/server.key' '!dist/index.html'
 
 # Case 16: the build itself can place a file Hosting would upload.
 B16="$WORKDIR/case16-after-build"
 init_hosting_repo "$B16"
 G3_SKIP_BUILD="" run_guard3 case16 "$B16" BUILD_CMD='mkdir -p dist && echo k=v >dist/.env.production'
 expect_g2 refused case16 "after-build: a credential the build wrote into dist/ refuses before the deploy" \
-  'ignored files sit in a Hosting public directory (after the build)' 'dist/.env.production'
+  'or directory symlinks, sit in a Hosting public directory (after the build)' 'dist/.env.production'
 
 # Case 17: DEPLOY_ALLOW_DIRTY=1 is the break-glass for this check too.
 run_guard3 case17 "$B14" DEPLOY_ALLOW_DIRTY=1
 expect_g2 deployed case17 "ignored-allow-dirty: DEPLOY_ALLOW_DIRTY=1 deploys with a logged banner" \
-  'DEPLOY_ALLOW_DIRTY=1: deploying with untracked or ignored files Hosting will upload' 'public/service-account.json'
+  'DEPLOY_ALLOW_DIRTY=1: deploying with files and symlinks guard 3 flagged' 'public/service-account.json'
 
 # Case 18: an unparseable firebase.json refuses; the upload set is unknown.
 B18="$WORKDIR/case18-bad-firebase-json"
@@ -710,6 +710,22 @@ G3_FORWARD="--only hosting" run_guard3 case32c "$B32"
 expect_g2 deployed case32c "forwarded-ordinary: an ordinary forwarded option still deploys" '!forwarded option'
 G3_FORWARD="--public=dist" run_guard3 case32d "$B32" DEPLOY_ALLOW_DIRTY=1
 expect_g2 deployed case32d "forwarded-override-break-glass: DEPLOY_ALLOW_DIRTY=1 deploys with a banner" "deploying with '--public=dist'"
+
+# Case 33 (CodeRabbit and Codex on #3046, #3050): a directory symlink in a
+# Hosting directory refuses, since Hosting follows it and git does not. A
+# file symlink is listed by git as usual and needs no special case.
+B33="$WORKDIR/case33-dir-symlink"
+init_hosting_repo "$B33"
+mkdir -p "$B33/private"
+echo k >"$B33/private/service-account.json"
+printf '%s\n' 'private/' >>"$B33/.gitignore"
+ln -s ../private "$B33/public/assets"
+git -C "$B33" add public/assets .gitignore
+git -C "$B33" commit --quiet -m "tracked dir symlink"
+run_guard3 case33 "$B33"
+expect_g2 refused case33 "dir-symlink: a tracked directory symlink in public/ refuses" 'public/assets (directory symlink)'
+run_guard3 case33b "$B33" DEPLOY_ALLOW_DIRTY=1
+expect_g2 deployed case33b "dir-symlink-break-glass: DEPLOY_ALLOW_DIRTY=1 deploys and lists it" 'public/assets (directory symlink)'
 
 # ---------------------------------------------------------------------------
 # Summary
