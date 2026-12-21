@@ -160,7 +160,7 @@ while IFS= read -r name; do
   # cheaper query keeps the gate from breaking the merge it protects.
   runs=$(gh api --method GET "repos/$REPO/commits/$SHA/check-runs" \
     -f check_name="$name" --paginate \
-    --jq '.check_runs[] | {name, status, conclusion, suite: .check_suite.id, started_at, app: .app.id}' 2>/dev/null) \
+    --jq '.check_runs[] | {name, status, conclusion, suite: .check_suite.id, started_at, app: .app.id, app_slug: (.app.slug // ""), external_id: (.external_id // "")}' 2>/dev/null) \
     || infra "could not read check runs named '$name' for $SHA"
   runs_json=$(printf '%s\n' "$runs" | jq -s '.') || infra "could not parse check runs named '$name'"
   fetched=$(jq -c --arg n "$name" --argjson r "$runs_json" '. + {($n): $r}' <<<"$fetched") \
@@ -200,7 +200,7 @@ if [ -n "$requirement_lines" ]; then
     if ! all_runs=$(jq -ce --arg n "$ctx" '.[$n]' <<<"$fetched"); then
       runs=$(gh api --method GET "repos/$REPO/commits/$SHA/check-runs" \
         -f check_name="$ctx" --paginate \
-        --jq '.check_runs[] | {name, status, conclusion, suite: .check_suite.id, started_at, app: .app.id}' 2>/dev/null) \
+        --jq '.check_runs[] | {name, status, conclusion, suite: .check_suite.id, started_at, app: .app.id, app_slug: (.app.slug // ""), external_id: (.external_id // "")}' 2>/dev/null) \
         || infra "could not read check runs named '$ctx' for $SHA"
       all_runs=$(printf '%s\n' "$runs" | jq -s '.') || infra "could not parse check runs named '$ctx'"
       fetched=$(jq -c --arg n "$ctx" --argjson r "$all_runs" '. + {($n): $r}' <<<"$fetched") \
@@ -212,9 +212,12 @@ if [ -n "$requirement_lines" ]; then
     check_state=$(head_check_runs_reduce "$ctx" <(printf '%s\n' "$runs_json") <(printf '%s\n' "$suite_json") | jq -r '.state') \
       || infra "could not reduce check runs named '$ctx'"
     status_state=absent
+    # Commit status contexts are case-insensitive on GitHub: a newer `ci`
+    # status replaces an older `CI` one, so the latest is chosen across every
+    # casing of the required name (wave audit of 04d0c824).
     if [ -z "$app" ]; then
       status_state=$(jq -r --arg n "$ctx" '
-        [.[] | select(.context == $n)]
+        [.[] | select((.context | ascii_downcase) == ($n | ascii_downcase))]
         | if length == 0 then "absent"
           else (max_by(.id) | .state
                 | if . == "success" then "green" elif . == "pending" then "pending" else "failed" end)

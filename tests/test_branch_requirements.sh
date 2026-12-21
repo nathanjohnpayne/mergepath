@@ -139,24 +139,67 @@ for classic_case in admin-config admin-empty-config admin-projection nonadmin-pr
       fixture=$(printf '%s' "$fixture" | jq '.data.repository.viewerPermission="ADMIN" |
         .data.repository.ref.refUpdateRule.requiredStatusCheckContexts=[]')
       case "$classic_case" in
-        admin-config) fixture=$(printf '%s' "$fixture" | jq '.data.repository.ref.branchProtectionRule={requiredStatusCheckContexts:["lint"]}') ;;
-        admin-empty-config) fixture=$(printf '%s' "$fixture" | jq '.data.repository.ref.branchProtectionRule={requiredStatusCheckContexts:[]}'); want_ctx='[]' ;;
+        admin-config) fixture=$(printf '%s' "$fixture" | jq '.data.repository.ref.branchProtectionRule={requiredStatusCheckContexts:["lint"],requiredStatusChecks:[{context:"lint",app:null}]}') ;;
+        admin-empty-config) fixture=$(printf '%s' "$fixture" | jq '.data.repository.ref.branchProtectionRule={requiredStatusCheckContexts:[],requiredStatusChecks:[]}'); want_ctx='[]' ;;
         *) want_state=unknown; want_ctx='[]' ;;
       esac ;;
     org-projection) fixture=$(printf '%s' "$fixture" | jq '.data.repository.isInOrganization=true'); want_state=unknown; want_ctx='[]' ;;
-    org-config) fixture=$(printf '%s' "$fixture" | jq '.data.repository.isInOrganization=true | .data.repository.ref.branchProtectionRule={requiredStatusCheckContexts:["lint"]}') ;;
+    org-config) fixture=$(printf '%s' "$fixture" | jq '.data.repository.isInOrganization=true | .data.repository.ref.branchProtectionRule={requiredStatusCheckContexts:["lint"],requiredStatusChecks:[{context:"lint",app:null}]}') ;;
     missing-viewer) fixture=$(printf '%s' "$fixture" | jq 'del(.data.repository.viewerPermission)'); want_state=unknown; want_ctx='[]' ;;
     missing-owner) fixture=$(printf '%s' "$fixture" | jq 'del(.data.repository.isInOrganization)'); want_state=unknown; want_ctx='[]' ;;
     read-viewer) fixture=$(printf '%s' "$fixture" | jq '.data.repository.viewerPermission="READ"'); want_state=unknown; want_ctx='[]' ;;
     null-context) fixture=$(printf '%s' "$fixture" | jq '.data.repository.ref.refUpdateRule.requiredStatusCheckContexts=null'); want_state=unknown; want_ctx='[]' ;;
     missing-context) fixture=$(printf '%s' "$fixture" | jq 'del(.data.repository.ref.refUpdateRule.requiredStatusCheckContexts)'); want_state=unknown; want_ctx='[]' ;;
-    malformed-config) fixture=$(printf '%s' "$fixture" | jq '.data.repository.ref.branchProtectionRule={requiredStatusCheckContexts:["lint",7]}'); want_state=unknown; want_ctx='[]' ;;
+    malformed-config) fixture=$(printf '%s' "$fixture" | jq '.data.repository.ref.branchProtectionRule={requiredStatusCheckContexts:["lint",7],requiredStatusChecks:[{context:"lint",app:null}]}'); want_state=unknown; want_ctx='[]' ;;
   esac
   out=$(GH_CLASSIC_BODY="$fixture" br_required_checks owner/repo main)
   if [ "$(field "$out" .state)" = "$want_state" ] && [ "$(field "$out" '.contexts | sort | tojson')" = "$(printf '%s' "$want_ctx" | jq -c .)" ]; then
     pass "classic $classic_case: configuration or proven personal WRITE projection, otherwise unknown"
   else fail "classic $classic_case expected $want_state/$want_ctx, got $out"; fi
 done
+
+# Wave audit of 04d0c824: the classic configuration names the App each
+# context must come from, and the requirement list keeps it. A same-named
+# check from another producer must not satisfy a pinned classic rule, so the
+# pinning is read, never modelled as any-producer, whenever the configuration
+# is visible; a configuration whose App identity cannot be read fails closed.
+admin_cfg() {  # <requiredStatusChecks JSON> [<requiredStatusCheckContexts JSON>]
+  printf '%s' "$GH_CLASSIC_DEFAULT" | jq --argjson checks "$1" --argjson ctx "${2:-[\"lint\",\"build\"]}" '
+    .data.repository.viewerPermission="ADMIN"
+    | .data.repository.ref.refUpdateRule.requiredStatusCheckContexts=[]
+    | .data.repository.ref.branchProtectionRule={requiredStatusCheckContexts:$ctx,requiredStatusChecks:$checks}'
+}
+out=$(GH_CLASSIC_BODY="$(admin_cfg '[{"context":"lint","app":{"databaseId":15368}},{"context":"build","app":null}]')" GH_RULESETS_BODY='[]' br_required_checks owner/repo main)
+if [ "$(field "$out" .state)" = known ] \
+   && [ "$(field "$out" '.requirements | sort_by(.context) | tojson')" = '[{"context":"build","app_id":null},{"context":"lint","app_id":"15368"}]' ] \
+   && [ "$(field "$out" .classic_source)" = configuration ]; then
+  pass "classic configuration: each context keeps the App the rule pins (null only for any source)"
+else fail "classic configuration app ids not preserved: $out"; fi
+for bad in missing not-array no-context bad-app string-id; do
+  case "$bad" in
+    missing) checks='null' ;;
+    not-array) checks='{"context":"lint"}' ;;
+    no-context) checks='[{"app":null},{"context":"build","app":null}]' ;;
+    bad-app) checks='[{"context":"lint","app":{}},{"context":"build","app":null}]' ;;
+    string-id) checks='[{"context":"lint","app":{"databaseId":"15368"}},{"context":"build","app":null}]' ;;
+  esac
+  out=$(GH_CLASSIC_BODY="$(admin_cfg "$checks")" GH_RULESETS_BODY='[]' br_required_checks owner/repo main)
+  if [ "$(field "$out" .state)" = unknown ] && [ "$(field "$out" '.requirements | length')" = 0 ] \
+     && [ "$(field "$out" '.errors | map(select(startswith("classic:"))) | length')" -ge 1 ]; then
+    pass "classic configuration with $bad requiredStatusChecks: App identity undetermined, so unknown"
+  else fail "classic configuration with $bad requiredStatusChecks expected unknown, got $out"; fi
+done
+out=$(GH_CLASSIC_BODY="$(admin_cfg '[{"context":"lint","app":null}]')" GH_RULESETS_BODY='[]' br_required_checks owner/repo main)
+if [ "$(field "$out" .state)" = unknown ]; then
+  pass "classic configuration whose requiredStatusChecks names a different context set: unknown"
+else fail "classic configuration with a mismatched context set expected unknown, got $out"; fi
+# The projection, which carries bare names, still models every classic
+# requirement as any-producer, and says so through classic_source.
+out=$(GH_CLASSIC=ok GH_RULESETS_BODY='[]' br_required_checks owner/repo main)
+if [ "$(field "$out" .state)" = known ] && [ "$(field "$out" .classic_source)" = projection ] \
+   && [ "$(field "$out" '[.requirements[] | select(.app_id != null)] | length')" = 0 ]; then
+  pass "classic projection: requirements are any-producer and classic_source is projection"
+else fail "classic projection expected any-producer requirements with classic_source projection, got $out"; fi
 
 # ── 1. Both surfaces answer: known, complete, unioned.
 out=$(GH_CLASSIC=ok GH_RULESETS=ok GH_RULESETS_BODY="$RULESET_ONE" \
