@@ -990,8 +990,8 @@ bad_checks() {
   local rollup_json=$1 required_names_json=$2
   printf '%s' "$rollup_json" | jq --argjson required_names "$required_names_json" '
     [.statusCheckRollup[]
-      | { label: (.name // .context // "?"), workflow: (.workflowName // ""), result: (.conclusion // .state // "") }
-      | select((.workflow != "PR Review Policy") or (.label != "Label Gate"))
+      | { label: (.name // .context // "?"), workflow: (.workflowName // ""), workflowPath: (.workflowPath // ""), result: (.conclusion // .state // "") }
+      | select(((.workflow != "PR Review Policy") and (.workflowPath != "pr-review-policy.yml")) or (.label != "Label Gate"))
       | (.label) as $label_name
       | select(($required_names | length) == 0 or ($required_names | index($label_name)) != null)
       | select((.result != "SUCCESS") and (.result != "SKIPPED") and (.result != "NEUTRAL"))
@@ -1617,6 +1617,29 @@ if grep -q 'select(.isRequired != false)' <<<"$(sed -n '/\] as \$counted_all/q;/
   pass "#1064: Label Gate stays visible to the presence test, so it is not reported MISSING"
 else
   fail "#1064: Label Gate is filtered out before the presence test — its requirement would be permanently MISSING"
+fi
+
+# GitHub can re-register the workflow's display name as its file path (a push
+# of a branch carrying an unparseable copy does it). The exclusion must then
+# still recognise Label Gate by the workflow FILE, or every
+# needs-external-review PR deadlocks on its own label (#3045, #3047).
+if grep -q '(.workflowPath != "pr-review-policy.yml")' <<<"$LABELGATE_BLOCK" \
+   && grep -q 'workflowPath: (.workflowPath // "")' <<<"$(sed -n '/statusCheckRollup\[\]/,/\] as \$counted_all/p' "$SCRIPT")"; then
+  pass "Label Gate is excluded by its workflow file as well as its display name"
+else
+  fail "Label Gate exclusion matches the display name only; a path-registered name deadlocks every needs-external-review PR"
+fi
+PATHNAME_ROLLUP='{"statusCheckRollup":[{"name":"lint","workflowName":"repo-lint","conclusion":"SUCCESS"},{"name":"Label Gate","workflowName":".github/workflows/pr-review-policy.yml","workflowPath":"pr-review-policy.yml","conclusion":"FAILURE"}]}'
+if [ "$(bad_checks "$PATHNAME_ROLLUP" '["lint","Label Gate"]' | jq 'length')" = 0 ]; then
+  pass "Label Gate under a path-registered workflow name is still excluded from the verdict"
+else
+  fail "Label Gate under a path-registered workflow name blocks gate (a)"
+fi
+SPOOF_ROLLUP='{"statusCheckRollup":[{"name":"Label Gate","workflowName":".github/workflows/other.yml","workflowPath":"other.yml","conclusion":"FAILURE"}]}'
+if [ "$(bad_checks "$SPOOF_ROLLUP" '["Label Gate"]' | jq 'length')" = 1 ]; then
+  pass "a Label Gate from any other workflow file still blocks"
+else
+  fail "a Label Gate from another workflow file was excluded"
 fi
 
 # PRESENCE is judged pre-exclusion, VERDICT post-exclusion.

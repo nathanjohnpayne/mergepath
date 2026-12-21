@@ -1846,6 +1846,7 @@ BAD_CHECKS=$(echo "$ROLLUP_JSON" | jq \
     | {
         label: (.name // .context // "?"),
         workflow: (.workflowName // ""),
+        workflowPath: (.workflowPath // ""),
         runId: (.runId // ""),
         status: (.status // ""),
         result: (.conclusion // .state // ""),
@@ -1879,6 +1880,14 @@ BAD_CHECKS=$(echo "$ROLLUP_JSON" | jq \
   #    human-hold is set. That enforcement is what Phase 4a is trying to
   #    unblock; clearance is verified separately in gate (c).
   #
+  #    The workflow is matched by its file as well as its display name. GitHub
+  #    reports the display name from its workflow registry, and a push of a
+  #    branch carrying an unparseable copy of the file re-registers the name as
+  #    the file path (".github/workflows/pr-review-policy.yml"). Matching the
+  #    name alone then counted the by-design Label Gate failure as blocking, and
+  #    every needs-external-review PR deadlocked: gate (a) waits on Label Gate,
+  #    and Label Gate waits on the label gate (a) clears (#3045, #3047).
+  #
   #    This exclusion used to drop the entry from the projection outright,
   #    which was correct while the filter judged rollup entries and became a
   #    hard deadlock the moment it started iterating requirements: Label Gate
@@ -1894,7 +1903,8 @@ BAD_CHECKS=$(echo "$ROLLUP_JSON" | jq \
   #    this run and active checks in every other run remain blocking.
   | ($counted_all
      | map(select(
-         (.workflow != "PR Review Policy") or
+         ((.workflow != "PR Review Policy")
+          and (.workflowPath != "pr-review-policy.yml")) or
          (.label != "Label Gate")
        ))
      | map(select(
