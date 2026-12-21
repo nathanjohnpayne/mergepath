@@ -636,6 +636,33 @@ chmod +x "$WORKDIR/case26-bin/jq"
 run_guard3 case26 "$B26" PATH="$WORKDIR/case26-bin:$STUB_DIR:$PATH"
 expect_g2 deployed case26 "no-jq: the Hosting guard reads firebase.json without jq" '!jq was called'
 
+# Case 27 (CodeRabbit on #3046): a glob character class is a class, not
+# literal brackets. `credentials[prod].json` excludes credentialsp.json, but
+# Hosting uploads a file literally named credentials[prod].json.
+B27="$WORKDIR/case27-char-class"
+init_hosting_repo "$B27"
+mkdir -p "$B27/dist"
+echo k >"$B27/dist/credentialsp.json"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials[prod].json"]}]}' >"$B27/firebase.json"
+git -C "$B27" commit --quiet -am "char-class ignore"
+run_guard3 case27 "$B27"
+expect_g2 deployed case27 "char-class: ignore credentials[prod].json excludes credentialsp.json" '!credentialsp.json'
+echo k >"$B27/dist/credentials[prod].json"
+run_guard3 case27b "$B27"
+expect_g2 refused case27b "char-class-literal: a file literally named credentials[prod].json is not excluded by the class" 'dist/credentials[prod].json' '!credentialsp.json'
+
+# Case 28: Hosting's built-in ignores apply even with `ignore: []`.
+B28="$WORKDIR/case28-builtin-ignores"
+init_hosting_repo "$B28"
+printf '%s\n' '.firebase/' 'firebase-debug.log' >>"$B28/.gitignore"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public","ignore":[]},{"target":"app","public":"dist"}]}' >"$B28/firebase.json"
+git -C "$B28" commit --quiet -am "builtin ignores"
+mkdir -p "$B28/public/.firebase"
+echo cache >"$B28/public/.firebase/hosting.site.cache"
+echo log >"$B28/public/firebase-debug.log"
+run_guard3 case28 "$B28"
+expect_g2 deployed case28 "builtin-ignores: .firebase/ cache and firebase-debug.log never refuse" '!hosting.site.cache' '!firebase-debug.log'
+
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------

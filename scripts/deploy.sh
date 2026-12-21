@@ -188,7 +188,9 @@ fi
 # Hosting's matcher, `**` is recursive only as a whole path segment;
 # elsewhere it is `*`, and `*` and `?` stay within one segment. Anything that
 # cannot be read fails closed: the upload set is unknown. Only node (which the
-# Firebase CLI runs on) is needed.
+# Firebase CLI runs on) is needed. Character classes (`[abc]`, `[!abc]`) stay
+# classes, and Hosting's built-in ignores (`.firebase/*`, firebase-debug logs)
+# apply to every target.
 hosting_targets() {
   [[ -f firebase.json ]] || return 0
   if ! command -v node >/dev/null 2>&1; then
@@ -215,9 +217,13 @@ hosting_targets() {
       } else { out += c; i++; }
     }
     const cfg = JSON.parse(out);
-    const seg = (s) => s.split(/(\*+|\?)/).map((t) =>
+    const seg = (s) => s.split(/(\*+|\?|\[[^\]\/]+\])/).map((t) =>
       t.startsWith("*") ? "[^/]*" : t === "?" ? "[^/]"
+        : (t.length > 2 && t.startsWith("[") && t.endsWith("]"))
+          ? "[" + t.slice(1, -1).replace(/^!/, "^") + "]"
         : t.replace(/[.^$+(){}|[\]\\]/g, "\\$&")).join("");
+    // Hosting always skips these, whatever the target configures.
+    const builtin = [".firebase/*", "**/firebase-debug.log", "**/firebase-debug.*.log"];
     const ere = (glob) => {
       const parts = glob.split("/");
       let re = "";
@@ -236,7 +242,7 @@ hosting_targets() {
       const ignore = h.ignore ?? [];
       if (!Array.isArray(ignore) || ignore.some((g) => typeof g !== "string")) throw new Error("hosting.ignore is not a list of strings");
       console.log("P\t" + line(h.public));
-      for (const g of ignore) console.log("I\t" + line(ere(g)));
+      for (const g of [...builtin, ...ignore]) console.log("I\t" + line(ere(g)));
     }
   '; then
     echo "Refusing to deploy: firebase.json could not be parsed, so the files Hosting would upload are unknown." >&2
