@@ -8,7 +8,7 @@ set -euo pipefail
 #   2. Local `HEAD` is exactly `origin/main`: neither behind it nor
 #      ahead of it (unpushed commits), and `origin/main` was fetched
 #      and exists. A failed fetch or a missing `origin/main` refuses.
-#   3. The working tree is clean (no modified or staged paths).
+#   3. The working tree is clean, and no ignored file sits where Hosting uploads.
 #
 # These three guards together prevent the stale-worktree class of deploy
 # (documented in https://github.com/nathanjohnpayne/mergepath/issues/77):
@@ -38,7 +38,8 @@ set -euo pipefail
 #   CF_API_TOKEN         Cloudflare API token with Purge Cache permission.
 #                        Typical source: 1Password (op read ...).
 #   CF_ZONE_ID           Cloudflare zone ID for the project domain.
-#   DEPLOY_ALLOW_DIRTY   Set to "1" to bypass the clean-working-tree guard.
+#   DEPLOY_ALLOW_DIRTY   Set to "1" to bypass the clean-working-tree guard
+#                        and the deployable-file check that goes with it.
 #                        Break-glass only — never set during routine deploys.
 #                        See DEPLOYMENT.md § Deploy guards.
 #
@@ -152,17 +153,202 @@ fi
 
 # Guard 3: working tree must be clean
 #
-# `git status --porcelain` prints one line per modified, staged, or
-# untracked path and is empty when the worktree matches HEAD with the
-# index. Deploying from a dirty tree silently ships whatever the
+# `git status --porcelain --untracked-files=all` prints one line per
+# modified, staged, or untracked path and is empty when the worktree
+# matches HEAD with the index. `--untracked-files=all` is explicit because a
+# local `status.showUntrackedFiles=no` would otherwise hide new files that
+# Hosting uploads. Deploying from a dirty tree silently ships whatever the
 # in-progress edits compile to — that diverges from the merged-on-main
 # state that reviewers signed off on (same failure class as #77).
+#
+# A clean status still lists no IGNORED file, and Hosting uploads whatever
+# its public directory holds, ignored or not: a `service-account.json`,
+# `*.pem` or `.env` the repository ignores, dropped under `public/`, passes
+# `git status` and ships (wave audit of 04d0c824). So the Hosting public
+# directories named in firebase.json are checked too:
+#   * a directory with tracked files is source, reviewed file by file, so
+#     ANY ignored file inside it refuses;
+#   * a directory with no tracked files is build output, ignored by design,
+#     so only credential-shaped names refuse. It is checked again after the
+#     build, which is what fills it.
+# Files the target's own Hosting `ignore` globs exclude are never uploaded,
+# so they are skipped (Codex and CodeRabbit on #3046).
 #
 # Break-glass override: DEPLOY_ALLOW_DIRTY=1 (env var, not a flag, so
 # `--force` doesn't accidentally subsume this guard — keeping the
 # override deliberate and audit-greppable). Logged with a clear ⚠️
 # trail when used.
-DIRTY="$(git status --porcelain)"
+
+# hosting_targets: for each Hosting target in firebase.json, a `P<TAB><dir>`
+# line for its public directory followed by one `I<TAB><ERE>` line per
+# `ignore` glob. No firebase.json, no Hosting, nothing printed. firebase.json
+# is read the way the Firebase CLI reads it (cjson: `//` and `/* */` comments
+# allowed), and each glob becomes an anchored ERE over paths relative to the
+# public directory, since Hosting never uploads what it matches. As in
+# Hosting's matcher, `**` is recursive only as a whole path segment;
+# elsewhere it is `*`, and `*` and `?` stay within one segment. Anything that
+# cannot be read fails closed: the upload set is unknown. Only node (which the
+# Firebase CLI runs on) is needed. A glob using a character class or a
+# backslash escape is not honoured (what it names is checked, never skipped),
+# and Hosting's built-in ignores (`.firebase/*`, firebase-debug logs) apply to
+# every target.
+hosting_targets() {
+  [[ -f firebase.json ]] || return 0
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Refusing to deploy: node (which the Firebase CLI runs on) is required to read the Hosting public directories from firebase.json." >&2
+    exit 1
+  fi
+  if ! node -e '
+    const fs = require("fs");
+    const src = fs.readFileSync("firebase.json", "utf8");
+    let out = "", i = 0, inStr = false;
+    while (i < src.length) {
+      const c = src[i], n = src[i + 1];
+      if (inStr) {
+        out += c;
+        if (c === "\\") { out += n ?? ""; i += 2; continue; }
+        if (c === "\"") inStr = false;
+        i++;
+      } else if (c === "\"") { inStr = true; out += c; i++; }
+      else if (c === "/" && n === "/") { while (i < src.length && src[i] !== "\n") i++; }
+      else if (c === "/" && n === "*") {
+        const close = src.indexOf("*/", i + 2);
+        if (close < 0) throw new Error("unterminated comment");
+        i = close + 2;
+      } else { out += c; i++; }
+    }
+    const cfg = JSON.parse(out);
+    // Only the glob syntax this conversion reproduces exactly is honoured:
+    // `*`, `?` and whole-segment `**`. A glob with a character class or a
+    // backslash escape is dropped, so files it would have excluded are
+    // checked instead: an approximation could skip a file Hosting uploads,
+    // and dropping can only refuse more (Codex and CodeRabbit on #3046).
+    // Brace and extglob patterns are dropped the same way: read literally,
+    // they would skip a literally named file that Hosting uploads.
+    const seg = (s) => s.split(/(\*+|\?)/).map((t) =>
+      t.startsWith("*") ? "[^/]*" : t === "?" ? "[^/]"
+        : t.replace(/[.^$+(){}|[\]\\]/g, "\\$&")).join("");
+    // Hosting always skips these, whatever the target configures.
+    const builtin = [".firebase/*", "**/firebase-debug.log", "**/firebase-debug.*.log"];
+    const ere = (glob) => {
+      if (/[[\\{}]|[?*+@!]\(/.test(glob)) throw new Error("unusable");
+      const parts = glob.split("/");
+      let re = "";
+      parts.forEach((p, i) => {
+        const last = i === parts.length - 1;
+        if (p === "**") re += last ? ".*" : "(.*/)?";
+        else re += seg(p) + (last ? "" : "/");
+      });
+      return "^" + re + "$";
+    };
+    const line = (s) => { if (/[\t\n\r]/.test(s)) throw new Error("tab or newline in a Hosting path"); return s; };
+    for (const h of [].concat(cfg.hosting ?? [])) {
+      if (h === null || typeof h !== "object") throw new Error("hosting entry is not an object");
+      if (h.public === undefined) continue;
+      if (typeof h.public !== "string") throw new Error("hosting.public is not a string");
+      const ignore = h.ignore ?? [];
+      if (!Array.isArray(ignore) || ignore.some((g) => typeof g !== "string")) throw new Error("hosting.ignore is not a list of strings");
+      console.log("P\t" + line(h.public));
+      for (const g of [...builtin, ...ignore]) {
+        let re;
+        try { re = ere(g); } catch (e) { if (e.message === "unusable") continue; throw e; }
+        console.log("I\t" + line(re));
+      }
+    }
+  '; then
+    echo "Refusing to deploy: firebase.json could not be parsed, so the files Hosting would upload are unknown." >&2
+    exit 1
+  fi
+}
+
+# undeployable_files: files Git does not track that a Hosting public
+# directory would upload, one per line. Ignored files follow the rules above.
+# Untracked files that are not ignored are already refused before the build
+# by the dirty-tree check, so here they are matched by credential name only:
+# that catches one a build writes into a directory no .gitignore covers.
+# Paths are read NUL-delimited and verbatim (`-z`), because Git otherwise
+# quotes unusual names and a quoted name would slip past the name match.
+undeployable_files() {
+  local targets target dir re list rel name source tracked kind
+  local -a ignore
+  targets="$(hosting_targets)" || exit 1
+  list="$(mktemp)"
+  local -a dirs=() ignores=()
+  while IFS=$'\t' read -r kind re; do
+    case "$kind" in
+      P) dirs+=("$re"); ignores+=("") ;;
+      I) ignores[${#ignores[@]}-1]+="$re"$'\n' ;;
+      '') ;;
+      *) rm -f "$list"; echo "Refusing to deploy: unreadable Hosting target list." >&2; exit 1 ;;
+    esac
+  done <<<"$targets"
+  local i
+  for i in ${dirs[@]+"${!dirs[@]}"}; do
+    dir="${dirs[$i]}"
+    dir="${dir#./}"; dir="${dir%/}"; [[ -n "$dir" ]] || dir=.
+    [[ -d "$dir" ]] || continue
+    ignore=()
+    while IFS= read -r re; do [[ -n "$re" ]] && ignore+=("$re"); done <<<"${ignores[$i]}"
+    # Hosting follows symlinks when it lists files, and git does not, so a
+    # directory symlink would hide what it points to from both scans. Each
+    # one is reported (CodeRabbit and Codex on #3046; #3050).
+    local link
+    find "$dir" -type l -print0 >"$list" || { rm -f "$list"; echo "Refusing to deploy: could not list symlinks under $dir." >&2; exit 1; }
+    while IFS= read -r -d '' link; do
+      if [[ -d "$link" ]]; then printf '%s (directory symlink)\n' "${link#./}"; fi
+    done <"$list"
+    # A failed read must not downgrade a source directory to build output.
+    tracked="$(git ls-files -- "$dir")" || { rm -f "$list"; exit 1; }
+    source=false
+    [[ -z "$tracked" ]] || source=true
+    for kind in ignored untracked; do
+      if [[ "$kind" == ignored ]]; then
+        git ls-files -z --others --ignored --exclude-standard -- "$dir" >"$list" || { rm -f "$list"; exit 1; }
+      else
+        git ls-files -z --others --exclude-standard -- "$dir" >"$list" || { rm -f "$list"; exit 1; }
+      fi
+      while IFS= read -r -d '' rel; do
+        [[ "$dir" == . ]] || rel="${rel#"$dir"/}"
+        for re in ${ignore[@]+"${ignore[@]}"}; do
+          [[ "$rel" =~ $re ]] && continue 2
+        done
+        name="${rel##*/}"
+        if { [[ "$kind" == ignored && "$source" == true ]]; } || \
+           [[ "$name" =~ ^(\.env.*|.*\.(pem|key|p12|pfx)|.*service[-_]account.*\.json|.*credentials.*\.json)$ ]]; then
+          if [[ "$dir" == . ]]; then printf '%s\n' "$rel"; else printf '%s/%s\n' "$dir" "$rel"; fi
+        fi
+      done <"$list"
+    done
+  done
+  rm -f "$list"
+}
+
+# refuse_undeployable <phase>: refuse (or, under DEPLOY_ALLOW_DIRTY=1, warn)
+# when undeployable_files lists anything.
+refuse_undeployable() {
+  local found
+  found="$(undeployable_files)" || exit 1
+  [[ -n "$found" ]] || return 0
+  if [[ "${DEPLOY_ALLOW_DIRTY:-0}" == "1" ]]; then
+    echo "⚠️  DEPLOY_ALLOW_DIRTY=1: deploying with files and symlinks guard 3 flagged in a Hosting public directory ($1); this is what the guard detected, not the full upload set:" >&2
+    printf '%s\n' "$found" >&2
+    return 0
+  fi
+  cat >&2 <<EOF
+Refusing to deploy: untracked or ignored files, or directory symlinks, sit in a Hosting public directory ($1).
+
+Hosting uploads every file there, ignored or not, and follows symlinks:
+$found
+
+Remove them (a credential never belongs under a deployed directory) so the
+deploy reflects only the reviewed tree.
+
+To override (break-glass only): DEPLOY_ALLOW_DIRTY=1 scripts/deploy.sh
+EOF
+  exit 1
+}
+
+DIRTY="$(git status --porcelain --untracked-files=all)"
 if [[ -n "$DIRTY" ]]; then
   if [[ "${DEPLOY_ALLOW_DIRTY:-0}" == "1" ]]; then
     echo "⚠️  DEPLOY_ALLOW_DIRTY=1: deploying with uncommitted changes:" >&2
@@ -183,6 +369,22 @@ EOF
     exit 1
   fi
 fi
+# The guard reads the Hosting public directories from firebase.json. A
+# forwarded option that makes Firebase upload a different set (another config
+# file, or a public directory override) would have it check the wrong files,
+# so such an option refuses (CodeRabbit and Codex on #3046; #3050).
+for arg in ${DEPLOY_ARGS[@]+"${DEPLOY_ARGS[@]}"}; do
+  case "$arg" in
+    --config|--config=*|-c|-c?*|--public|--public=*)
+      if [[ "${DEPLOY_ALLOW_DIRTY:-}" == "1" ]]; then
+        echo "⚠️  DEPLOY_ALLOW_DIRTY=1: deploying with '$arg', which guard 3 does not check." >&2
+      else
+        echo "Refusing to deploy: the forwarded option '$arg' changes which files Hosting uploads, and guard 3 checks only the public directories firebase.json names. Set DEPLOY_ALLOW_DIRTY=1 to override." >&2
+        exit 1
+      fi ;;
+  esac
+done
+refuse_undeployable "before the build"
 
 # Step 1: Build
 if [[ "$BUILD_SKIP" == "true" ]]; then
@@ -207,6 +409,8 @@ else
   # would only surface tee's exit code. Strict-bash closes both.
   bash -euo pipefail -c -- "$BUILD_CMD"
 fi
+# The build fills build-output directories; check them as Hosting will see them.
+refuse_undeployable "after the build"
 
 # Step 2: Deploy
 echo ">> Deploying via op-firebase-deploy"

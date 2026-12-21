@@ -448,6 +448,303 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Cases 13-18 (wave audit of 04d0c824): a clean `git status` must not hide a
+# file Hosting would upload. Each fixture is a feature-branch repo with a
+# firebase.json naming public/ (tracked source) and dist/ (build output), run
+# with --force so only guard 3 and the deployable-file check are in play.
+# ---------------------------------------------------------------------------
+init_hosting_repo() {  # <repo>
+  init_fixture_repo "$1"
+  printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist"}]}' >"$1/firebase.json"
+  printf '%s\n' '*.pem' '*.key' 'service-account.json' '.env*' 'dist/' >"$1/.gitignore"
+  mkdir -p "$1/public"
+  echo '<h1>hi</h1>' >"$1/public/index.html"
+  git -C "$1" add firebase.json .gitignore public/index.html
+  git -C "$1" commit --quiet -m "hosting"
+}
+run_guard3() {  # <tag> <repo> [env assignments...] -- sets G2_RC, as run_guard2 does
+  local tag="$1" repo="$2"; shift 2
+  : >"$WORKDIR/$tag.ofd"
+  set +e
+  (
+    cd "$repo" || exit 99
+    unset DEPLOY_ALLOW_DIRTY
+    env PATH="$STUB_DIR:$PATH" OFD_LOG="$WORKDIR/$tag.ofd" "$@" \
+      bash "$SCRIPT" --force --skip-cf-purge ${G3_SKIP_BUILD---skip-build} ${G3_FORWARD:+-- $G3_FORWARD}
+  ) >"$WORKDIR/$tag.out" 2>"$WORKDIR/$tag.err"
+  G2_RC=$?
+  set -e
+}
+
+# Case 13: status.showUntrackedFiles=no must not hide an untracked asset.
+B13="$WORKDIR/case13-untracked-hidden"
+init_hosting_repo "$B13"
+git -C "$B13" config status.showUntrackedFiles no
+echo 'draft' >"$B13/public/draft.html"
+run_guard3 case13 "$B13"
+expect_g2 refused case13 "untracked-hidden: an untracked public/ file refuses even with status.showUntrackedFiles=no" \
+  'working tree is dirty' 'public/draft.html'
+
+# Case 14: an ignored credential under a tracked public/ directory refuses.
+B14="$WORKDIR/case14-ignored-public"
+init_hosting_repo "$B14"
+echo 'secret' >"$B14/public/service-account.json"
+run_guard3 case14 "$B14"
+expect_g2 refused case14 "ignored-public: an ignored service-account.json under public/ refuses" \
+  'or directory symlinks, sit in a Hosting public directory (before the build)' 'public/service-account.json'
+
+# Case 15: build output under an ignored dist/ deploys; a key there refuses.
+B15="$WORKDIR/case15-build-output"
+init_hosting_repo "$B15"
+mkdir -p "$B15/dist"
+echo '<h1>built</h1>' >"$B15/dist/index.html"
+run_guard3 case15 "$B15"
+expect_g2 deployed case15 "build-output: ordinary ignored build output under dist/ deploys" \
+  '!ignored files sit in a Hosting public directory'
+echo 'key' >"$B15/dist/server.key"
+run_guard3 case15b "$B15"
+expect_g2 refused case15b "build-output-key: a credential-shaped file under dist/ refuses" \
+  'or directory symlinks, sit in a Hosting public directory' 'dist/server.key' '!dist/index.html'
+
+# Case 16: the build itself can place a file Hosting would upload.
+B16="$WORKDIR/case16-after-build"
+init_hosting_repo "$B16"
+G3_SKIP_BUILD="" run_guard3 case16 "$B16" BUILD_CMD='mkdir -p dist && echo k=v >dist/.env.production'
+expect_g2 refused case16 "after-build: a credential the build wrote into dist/ refuses before the deploy" \
+  'or directory symlinks, sit in a Hosting public directory (after the build)' 'dist/.env.production'
+
+# Case 17: DEPLOY_ALLOW_DIRTY=1 is the break-glass for this check too.
+run_guard3 case17 "$B14" DEPLOY_ALLOW_DIRTY=1
+expect_g2 deployed case17 "ignored-allow-dirty: DEPLOY_ALLOW_DIRTY=1 deploys with a logged banner" \
+  'DEPLOY_ALLOW_DIRTY=1: deploying with files and symlinks guard 3 flagged' 'public/service-account.json'
+
+# Case 18: an unparseable firebase.json refuses; the upload set is unknown.
+B18="$WORKDIR/case18-bad-firebase-json"
+init_hosting_repo "$B18"
+echo '{not json' >"$B18/firebase.json"
+git -C "$B18" commit --quiet -am "break firebase.json"
+run_guard3 case18 "$B18"
+expect_g2 refused case18 "bad-firebase-json: an unparseable firebase.json refuses" \
+  'firebase.json could not be parsed'
+
+# Cases 19-22 (Codex and CodeRabbit on #3046).
+# Case 19: firebase.json is read as the Firebase CLI reads it (cjson), so a
+# commented configuration deploys; the comment's slashes inside a string stay.
+B19="$WORKDIR/case19-commented-json"
+init_hosting_repo "$B19"
+cat >"$B19/firebase.json" <<'JSON'
+{
+  // Hosting site
+  "hosting": [ /* the static site */ {"target": "site", "public": "public", "headers": [{"source": "//cdn/**", "headers": []}]},
+               {"target": "app", "public": "dist"} ]
+}
+JSON
+git -C "$B19" commit --quiet -am "comment firebase.json"
+run_guard3 case19 "$B19"
+expect_g2 deployed case19 "commented-json: a firebase.json with comments deploys" '!could not be parsed'
+echo 'secret' >"$B19/public/service-account.json"
+run_guard3 case19b "$B19"
+expect_g2 refused case19b "commented-json-still-checked: the commented configuration's public/ is still checked" 'public/service-account.json'
+
+# Case 20: a file the target's Hosting `ignore` excludes is never uploaded,
+# so it does not refuse; without that ignore it does.
+B20="$WORKDIR/case20-hosting-ignore"
+init_hosting_repo "$B20"
+printf '%s\n' '.DS_Store' >>"$B20/.gitignore"
+git -C "$B20" commit --quiet -am "ignore .DS_Store"
+touch "$B20/public/.DS_Store"
+run_guard3 case20 "$B20"
+expect_g2 refused case20 "hosting-ignore-absent: an ignored public/.DS_Store refuses when Hosting would upload it" 'public/.DS_Store'
+printf '%s\n' '{"hosting":[{"target":"site","public":"public","ignore":["firebase.json","**/.*","**/node_modules/**"]},{"target":"app","public":"dist"}]}' >"$B20/firebase.json"
+git -C "$B20" commit --quiet -am "hosting ignore"
+run_guard3 case20b "$B20"
+expect_g2 deployed case20b "hosting-ignore: a file the target's ignore globs exclude does not refuse" '!public/.DS_Store'
+echo 'secret' >"$B20/public/service-account.json"
+run_guard3 case20c "$B20"
+expect_g2 refused case20c "hosting-ignore-narrow: the ignore globs exclude only what they match" 'public/service-account.json' '!public/.DS_Store'
+
+# Case 21: Git quotes unusual names unless -z; a credential with a non-ASCII
+# name under build output must still be matched.
+B21="$WORKDIR/case21-quoted-path"
+init_hosting_repo "$B21"
+mkdir -p "$B21/dist/café"
+echo 'key' >"$B21/dist/café/clé.key"
+run_guard3 case21 "$B21"
+expect_g2 refused case21 "quoted-path: a non-ASCII credential name under dist/ refuses" 'dist/café/clé.key'
+
+# Case 22: the documented `.env*` covers names like .envrc.
+B22="$WORKDIR/case22-envrc"
+init_hosting_repo "$B22"
+mkdir -p "$B22/dist"
+echo 'export X=1' >"$B22/dist/.envrc"
+run_guard3 case22 "$B22"
+expect_g2 refused case22 "envrc: dist/.envrc matches the documented .env* pattern" 'dist/.envrc'
+
+# Case 23 (CodeRabbit on #3046): a build that writes a credential into a
+# Hosting directory no .gitignore covers is refused after the build.
+B23="$WORKDIR/case23-unignored-build-output"
+init_hosting_repo "$B23"
+grep -v '^dist/$' "$B23/.gitignore" | grep -v '^service-account.json$' >"$B23/.gitignore.new"
+mv "$B23/.gitignore.new" "$B23/.gitignore"
+git -C "$B23" commit --quiet -am "dist not ignored"
+G3_SKIP_BUILD="" run_guard3 case23 "$B23" BUILD_CMD='mkdir -p dist && echo k >dist/service-account.json && echo hi >dist/index.html'
+expect_g2 refused case23 "unignored-build-output: a credential the build writes into an un-ignored dist/ refuses after the build" \
+  'sit in a Hosting public directory (after the build)' 'dist/service-account.json' '!dist/index.html'
+
+# Case 24: a failed tracked-file read fails closed instead of treating a
+# source directory as build output. A git shim fails only that read.
+B24="$WORKDIR/case24-tracked-read-fails"
+init_hosting_repo "$B24"
+touch "$B24/public/.DS_Store"
+printf '%s\n' '.DS_Store' >>"$B24/.gitignore"
+git -C "$B24" commit --quiet -am "ignore .DS_Store"
+mkdir -p "$WORKDIR/case24-bin"
+REAL_GIT="$(command -v git)"
+cat >"$WORKDIR/case24-bin/git" <<SHIM
+#!/usr/bin/env bash
+if [ "\$*" = "ls-files -- public" ]; then echo "fatal: index.lock held" >&2; exit 128; fi
+exec "$REAL_GIT" "\$@"
+SHIM
+chmod +x "$WORKDIR/case24-bin/git"
+run_guard3 case24 "$B24" PATH="$WORKDIR/case24-bin:$STUB_DIR:$PATH"
+expect_g2 refused case24 "tracked-read-fails: a failed tracked-file read refuses rather than downgrading public/ to build output" \
+  'index.lock held' '!Deploying via'
+
+# Case 25 (CodeRabbit on #3046): `**` is recursive only as a whole path
+# segment, as in Hosting's matcher. `**.json` stays within one segment, so a
+# nested credential is still uploaded and refuses; `**/*.json` excludes it.
+B25="$WORKDIR/case25-glob-segment"
+init_hosting_repo "$B25"
+mkdir -p "$B25/dist/nested"
+echo k >"$B25/dist/nested/service-account.json"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["**.json"]}]}' >"$B25/firebase.json"
+git -C "$B25" commit --quiet -am "segment-local ignore"
+run_guard3 case25 "$B25"
+expect_g2 refused case25 "glob-segment: ignore **.json does not reach a nested dist/nested/service-account.json" 'dist/nested/service-account.json'
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["**/*.json"]}]}' >"$B25/firebase.json"
+git -C "$B25" commit --quiet -am "recursive ignore"
+run_guard3 case25b "$B25"
+expect_g2 deployed case25b "glob-recursive: ignore **/*.json excludes the nested file Hosting will not upload" '!dist/nested/service-account.json'
+
+# Case 26 (CodeRabbit on #3046): the guard needs no jq. A jq that fails when
+# called sits first on PATH; the deploy still reads firebase.json and runs.
+B26="$WORKDIR/case26-no-jq"
+init_hosting_repo "$B26"
+mkdir -p "$WORKDIR/case26-bin"
+printf '#!/usr/bin/env bash\necho "jq was called" >&2\nexit 127\n' >"$WORKDIR/case26-bin/jq"
+chmod +x "$WORKDIR/case26-bin/jq"
+run_guard3 case26 "$B26" PATH="$WORKDIR/case26-bin:$STUB_DIR:$PATH"
+expect_g2 deployed case26 "no-jq: the Hosting guard reads firebase.json without jq" '!jq was called'
+
+# Case 27 (Codex and CodeRabbit on #3046): a glob with a character class is
+# not honoured, because an ERE approximation can skip a file Hosting uploads.
+# What it names is checked instead, so the credential refuses.
+B27="$WORKDIR/case27-char-class"
+init_hosting_repo "$B27"
+mkdir -p "$B27/dist"
+echo k >"$B27/dist/credentials[prod].json"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials[prod].json"]}]}' >"$B27/firebase.json"
+git -C "$B27" commit --quiet -am "char-class ignore"
+run_guard3 case27 "$B27"
+expect_g2 refused case27 "char-class: a class glob is not honoured, so a literal credentials[prod].json refuses" 'dist/credentials[prod].json'
+
+# Case 28: Hosting's built-in ignores apply even with `ignore: []`.
+B28="$WORKDIR/case28-builtin-ignores"
+init_hosting_repo "$B28"
+printf '%s\n' '.firebase/' 'firebase-debug.log' >>"$B28/.gitignore"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public","ignore":[]},{"target":"app","public":"dist"}]}' >"$B28/firebase.json"
+git -C "$B28" commit --quiet -am "builtin ignores"
+mkdir -p "$B28/public/.firebase"
+echo cache >"$B28/public/.firebase/hosting.site.cache"
+echo log >"$B28/public/firebase-debug.log"
+run_guard3 case28 "$B28"
+expect_g2 deployed case28 "builtin-ignores: .firebase/ cache and firebase-debug.log never refuse" '!hosting.site.cache' '!firebase-debug.log'
+
+# Case 29 (Codex and CodeRabbit on #3046): none of the class forms that an
+# ERE translation got wrong may skip a credential Hosting uploads: a negated
+# class or range reaching "/", a leading or literal hyphen, an empty negated
+# class, a POSIX class, or a backslash escape.
+B29="$WORKDIR/case29-unsupported-globs"
+init_hosting_repo "$B29"
+mkdir -p "$B29/dist/credentials"
+for f in credentials/service-account.json credentials-prod.json credentials_.json credentials-x.json; do
+  echo k >"$B29/dist/$f"
+done
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials[!x]*.json","credentials[.-0]*.json","credentials[!-_]*.json","credentials[!]*.json","credentials[-a].json","credentials[[:punct:]]prod.json","credentials\\-x.json"]}]}' >"$B29/firebase.json"
+git -C "$B29" commit --quiet -am "unsupported globs"
+run_guard3 case29 "$B29"
+expect_g2 refused case29 "unsupported-globs: class and escape globs skip nothing" \
+  'dist/credentials/service-account.json' 'dist/credentials-prod.json' 'dist/credentials_.json' 'dist/credentials-x.json'
+
+# Case 30: the supported syntax is still honoured next to a dropped glob.
+B30="$WORKDIR/case30-supported-beside-dropped"
+init_hosting_repo "$B30"
+mkdir -p "$B30/dist/keys"
+echo k >"$B30/dist/keys/site.pem"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials[ab].json","keys/*.pem"]}]}' >"$B30/firebase.json"
+git -C "$B30" commit --quiet -am "supported beside dropped"
+run_guard3 case30 "$B30"
+expect_g2 deployed case30 "supported-beside-dropped: keys/*.pem is still honoured when a class glob is dropped" '!dist/keys/site.pem'
+
+# Case 31 (CodeRabbit on #3046): brace and extglob ignores are dropped like
+# classes, so a literally named credential they would skip is checked.
+B31="$WORKDIR/case31-brace-extglob"
+init_hosting_repo "$B31"
+mkdir -p "$B31/dist"
+echo k >"$B31/dist/credentials{prod,dev}.json"
+echo k >"$B31/dist/credentials@(prod|dev).json"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials{prod,dev}.json","credentials@(prod|dev).json"]}]}' >"$B31/firebase.json"
+git -C "$B31" commit --quiet -am "brace and extglob ignores"
+run_guard3 case31 "$B31"
+expect_g2 refused case31 "brace-extglob: brace and extglob ignores skip nothing" 'dist/credentials{prod,dev}.json' 'dist/credentials@(prod|dev).json'
+
+# Case 32 (CodeRabbit and Codex on #3046, #3050): a forwarded option that
+# changes the upload set refuses, since guard 3 reads only firebase.json.
+B32="$WORKDIR/case32-forwarded-override"
+init_hosting_repo "$B32"
+for opt in --config=firebase.prod.json --public=dist; do
+  G3_FORWARD="$opt --only hosting" run_guard3 "case32$opt" "$B32"
+  expect_g2 refused "case32$opt" "forwarded-override: $opt refuses" "forwarded option '$opt'"
+done
+G3_FORWARD="--only hosting" run_guard3 case32c "$B32"
+expect_g2 deployed case32c "forwarded-ordinary: an ordinary forwarded option still deploys" '!forwarded option'
+G3_FORWARD="--public=dist" run_guard3 case32d "$B32" DEPLOY_ALLOW_DIRTY=1
+expect_g2 deployed case32d "forwarded-override-break-glass: DEPLOY_ALLOW_DIRTY=1 deploys with a banner" "deploying with '--public=dist'"
+
+# Case 33 (CodeRabbit and Codex on #3046, #3050): a directory symlink in a
+# Hosting directory refuses, since Hosting follows it and git does not. A file
+# symlink is listed by git as usual and must neither refuse nor end the scan.
+B33="$WORKDIR/case33-dir-symlink"
+init_hosting_repo "$B33"
+mkdir -p "$B33/private"
+echo k >"$B33/private/service-account.json"
+printf '%s\n' 'private/' >>"$B33/.gitignore"
+ln -s ../private "$B33/public/assets"
+git -C "$B33" add public/assets .gitignore
+git -C "$B33" commit --quiet -m "tracked dir symlink"
+run_guard3 case33 "$B33"
+expect_g2 refused case33 "dir-symlink: a tracked directory symlink in public/ refuses" 'public/assets (directory symlink)'
+run_guard3 case33b "$B33" DEPLOY_ALLOW_DIRTY=1
+expect_g2 deployed case33b "dir-symlink-break-glass: DEPLOY_ALLOW_DIRTY=1 deploys and lists it" 'public/assets (directory symlink)'
+
+# Case 34 (CodeRabbit on #3046): a file symlink alone deploys; listed after a
+# directory symlink, it does not hide the refusal.
+B34="$WORKDIR/case34-file-symlink"
+init_hosting_repo "$B34"
+ln -s index.html "$B34/public/zz-alias.html"
+git -C "$B34" add public/zz-alias.html
+git -C "$B34" commit --quiet -m "file symlink"
+run_guard3 case34 "$B34"
+expect_g2 deployed case34 "file-symlink: a file symlink in public/ deploys" '!directory symlink'
+mkdir -p "$B34/private"
+printf '%s\n' 'private/' >>"$B34/.gitignore"
+ln -s ../private "$B34/public/aa-assets"
+git -C "$B34" add public/aa-assets .gitignore
+git -C "$B34" commit --quiet -m "dir symlink beside file symlink"
+run_guard3 case34b "$B34"
+expect_g2 refused case34b "file-and-dir-symlink: a directory symlink still refuses beside a file symlink" 'public/aa-assets (directory symlink)'
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo
