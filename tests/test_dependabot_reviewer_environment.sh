@@ -258,7 +258,12 @@ case "$*" in
     printf '%s\n' "$SHIM_HEAD"
     ;;
   "pr view "*"--json autoMergeRequest"*)
-    echo false
+    # An armed request reads back as withdrawn once --disable-auto succeeds
+    # (wave audit of 04d0c824); SHIM_DISARM_FAILS keeps it armed.
+    if [ "${SHIM_ARMED:-false}" = true ] && [ ! -f "$SHIM_LOG.disarmed" ]; then echo true; else echo false; fi
+    ;;
+  "pr merge --disable-auto "*)
+    [ -n "${SHIM_DISARM_FAILS:-}" ] || touch "$SHIM_LOG.disarmed"
     ;;
   "api -X POST repos/owner/repo/pulls/1/reviews "*)
     [ "${GH_TOKEN:-}" = reviewer-pat ] || { echo "gh shim: approval under ${GH_TOKEN:-<unset>}" >&2; exit 95; }
@@ -275,6 +280,7 @@ chmod +x "$BOX/bin/gh"
 run_approve() {  # <reviewer_token> <login> [update_type] [labels] [recorded]; SHIM_BASE/SHIM_HEAD override
   : >"$BOX/gh.log"
   : >"$BOX/output"
+  rm -f "$BOX/gh.log.disarmed"
   ( cd "$BOX" && PATH="$BOX/bin:$PATH" SHIM_LOG="$BOX/gh.log" SHIM_COMMITS="$BOX/commits.json" \
       SHIM_LOGIN="$2" SHIM_LABELS="${4:-}" SHIM_HEAD="${SHIM_HEAD-$HEAD_SHA}" SHIM_BASE="${SHIM_BASE:-main}" \
       DEFAULT_BRANCH=main \
@@ -347,6 +353,30 @@ if [ "$rc" -eq 0 ] \
   pass "approve: patch bump approved on the exact head, read back, merge=true; the PAT ran exactly two calls"
 else
   fail "approve: happy path rc=$rc reviewer_calls=$reviewer_calls output=$(cat "$BOX/output") log=$(cat "$BOX/gh.log"): $out"
+fi
+
+# Wave audit of 04d0c824: an auto-merge request armed by an earlier run is
+# withdrawn, and read back as withdrawn under GITHUB_TOKEN, before the
+# approval is written; a withdrawal that does not stick approves nothing.
+set +e
+out=$(SHIM_ARMED=true run_approve reviewer-pat nathanpayne-claude 2>&1); rc=$?
+set -e
+disarm_line=$(grep -n '|pr merge --disable-auto ' "$BOX/gh.log" | head -n 1 | cut -d: -f1)
+post_line=$(grep -n '|api -X POST repos/owner/repo/pulls/1/reviews' "$BOX/gh.log" | head -n 1 | cut -d: -f1)
+if [ "$rc" -eq 0 ] && [ -n "$disarm_line" ] && [ -n "$post_line" ] && [ "$disarm_line" -lt "$post_line" ] \
+   && grep -Fq 'github-token|pr merge --disable-auto https://example.test/owner/repo/pull/1' "$BOX/gh.log"; then
+  pass "approve: an armed auto-merge request is withdrawn under GITHUB_TOKEN before the approval is written"
+else
+  fail "approve: armed request withdrawal rc=$rc log=$(cat "$BOX/gh.log"): $out"
+fi
+set +e
+out=$(SHIM_ARMED=true SHIM_DISARM_FAILS=1 run_approve reviewer-pat nathanpayne-claude 2>&1); rc=$?
+set -e
+if [ "$rc" -eq 1 ] && ! posted && [ ! -s "$BOX/output" ] \
+   && [[ "$out" == *"does not read back as withdrawn"* ]]; then
+  pass "approve: a withdrawal that does not read back approves nothing and fails closed"
+else
+  fail "approve: unconfirmed withdrawal rc=$rc output=$(cat "$BOX/output"): $out"
 fi
 
 # #2874: the Dependabot-only approver, declared as a quoted and commented

@@ -135,6 +135,7 @@
 #         "contexts": [ "<check name>", ... ],   # sorted, deduped
 #         "requirements": [ { "context": "<name>",
 #                             "app_id": "<id>"|null }, ... ],
+#         "classic_source": "configuration"|"projection"|null,
 #         "surfaces": [ "classic", "rulesets" ], # the ones that ANSWERED
 #         "errors":   [ "<surface>: <message>", ... ] }
 #
@@ -143,7 +144,11 @@
 #     keeps one entry per rule: GitHub evaluates rules independently, so one
 #     context can be pinned to app A by one ruleset and accepted from any
 #     producer by another, and only the uncollapsed list preserves that.
-#     `app_id: null` means any producer satisfies the rule.
+#     `app_id: null` means any producer satisfies the rule. A classic rule
+#     read from its configuration carries the App it pins; one read from the
+#     viewer projection carries bare names and is modelled as any-producer.
+#     `classic_source` (null unless `known`) says which, so a caller acting
+#     under a credential that bypasses protection can refuse the projection.
 #     Never returns non-zero for an unreadable config — an unreadable config
 #     is a RESULT (`unknown`), not a failure of the helper. Callers branch on
 #     `.state`, so a helper that exited would force every caller to duplicate
@@ -227,7 +232,8 @@ br_required_checks() {
   local branch="${2-}"
   local owner name branch_enc
   local classic_out rulesets_out errfile
-  local classic_ctx='[]' rulesets_ctx='[]'
+  local classic_ctx='[]' rulesets_ctx='[]' classic_req='[]' classic_source='null'
+  local classic_parsed
   local surfaces='[]' errors='[]'
   local classic_ok=0 rulesets_ok=0
   local ref_seen
@@ -271,7 +277,7 @@ br_required_checks() {
           isInOrganization viewerPermission
           ref(qualifiedName:$qualifiedName){
             refUpdateRule{ requiredStatusCheckContexts }
-            branchProtectionRule{ requiredStatusCheckContexts }
+            branchProtectionRule{ requiredStatusCheckContexts requiredStatusChecks{ context app{ databaseId } } }
           }
         }
       }' \
@@ -297,22 +303,51 @@ br_required_checks() {
         # would stop scrutinising it and clear. An unexpected shape means the
         # surface was not understood, which is the same as not having read it —
         # the fail-closed treatment the ruleset payloads already get.
-        if classic_ctx="$(printf '%s' "$classic_out" | jq -c '
+        # The configuration also names the App each classic context must
+        # come from (`requiredStatusChecks[].app`, null for "any source"),
+        # and that pinning is part of the requirement: a same-named check
+        # from another producer does not satisfy it on GitHub, so it must
+        # not satisfy a caller of this lib either (wave audit of 04d0c824).
+        # Read it whenever the configuration is visible, and fail closed when
+        # it is missing, malformed, or names a different context set than
+        # `requiredStatusCheckContexts`. Only the projection fallback, which
+        # carries bare names, keeps `app_id: null`, and `classic_source`
+        # says which surface answered so a caller that must know the pinning
+        # can refuse the projection.
+        if classic_parsed="$(printf '%s' "$classic_out" | jq -c '
+            def strings_only($label):
+              if (. | type) != "array"
+              then error("\($label) is not an array (\(. | type))")
+              elif (map(select(type != "string")) | length) > 0
+              then error("\($label) carries \(map(select(type != "string")) | length) non-string entry/entries")
+              else . end;
             .data.repository as $repo | $repo.ref as $ref |
-            (if $ref.branchProtectionRule != null then
-               if ($ref.branchProtectionRule | type) != "object" then error("invalid classic configuration")
-               else $ref.branchProtectionRule.requiredStatusCheckContexts end
-             elif $repo.isInOrganization == false and $repo.viewerPermission == "WRITE" then
-               if $ref.refUpdateRule == null then []
+            if $ref.branchProtectionRule != null then
+              if ($ref.branchProtectionRule | type) != "object" then error("invalid classic configuration") else . end
+              | ($ref.branchProtectionRule.requiredStatusCheckContexts | strings_only("requiredStatusCheckContexts")) as $ctx
+              | $ref.branchProtectionRule.requiredStatusChecks as $checks
+              | if ($checks | type) != "array"
+                then error("requiredStatusChecks is not an array (\($checks | type)); the required App of each classic context cannot be determined")
+                elif ($checks | map(select((type != "object")
+                        or ((.context | type) != "string")
+                        or ((.app != null) and (((.app | type) != "object") or ((.app.databaseId | type) != "number"))))) | length) > 0
+                then error("requiredStatusChecks carries an entry without a string context and a null or numeric app.databaseId")
+                elif ($checks | map(.context) | unique) != ($ctx | unique)
+                then error("requiredStatusChecks names a different context set than requiredStatusCheckContexts")
+                else { source: "configuration", contexts: $ctx,
+                       requirements: [ $checks[] | { context: .context,
+                         app_id: (if .app == null then null else (.app.databaseId | tostring) end) } ] }
+                end
+            elif $repo.isInOrganization == false and $repo.viewerPermission == "WRITE" then
+              (if $ref.refUpdateRule == null then []
                elif ($ref.refUpdateRule | type) != "object" then error("invalid classic projection")
-               else $ref.refUpdateRule.requiredStatusCheckContexts end
-             else error("classic projection completeness unproven for this viewer") end) as $ctx
-            | if ($ctx | type) != "array"
-              then error("requiredStatusCheckContexts is not an array (\($ctx | type))")
-              elif ($ctx | map(select(type != "string")) | length) > 0
-              then error("requiredStatusCheckContexts carries \($ctx | map(select(type != "string")) | length) non-string entry/entries")
-              else $ctx
-              end' 2>"$errfile")"; then
+               else ($ref.refUpdateRule.requiredStatusCheckContexts | strings_only("requiredStatusCheckContexts")) end) as $ctx
+              | { source: "projection", contexts: $ctx,
+                  requirements: [ $ctx[] | { context: ., app_id: null } ] }
+            else error("classic projection completeness unproven for this viewer") end' 2>"$errfile")"; then
+          classic_ctx="$(printf '%s' "$classic_parsed" | jq -c '.contexts')"
+          classic_req="$(printf '%s' "$classic_parsed" | jq -c '.requirements')"
+          classic_source="$(printf '%s' "$classic_parsed" | jq -c '.source')"
           classic_ok=1
         else
           classic_ctx='[]'
@@ -539,6 +574,8 @@ EOF
   # from a total one — but it is never a licence to act on the list.
   jq -nc \
     --argjson classic "$classic_ctx" \
+    --argjson classic_req "$classic_req" \
+    --argjson classic_source "$classic_source" \
     --argjson rulesets "$rulesets_ctx" \
     --argjson surfaces "$surfaces" \
     --argjson errors "$errors" \
@@ -559,17 +596,17 @@ EOF
         # Collapsing them loses exactly the distinction that decides whether a
         # given run satisfies the branch.
         #
-        # `app_id` is null for "any producer satisfies this". Classic
-        # requirements are always null, by necessity rather than by
-        # observation: `RefUpdateRule` exposes `requiredStatusCheckContexts` as
-        # bare strings, and `BranchProtectionRule`, which does carry app
-        # identity, needs `Administration:read` — the scope this lib exists to
-        # avoid depending on. Modelling an unreadable pinning as any-producer
-        # is the choice that cannot block a merge GitHub would allow.
+        # `app_id` is null for "any producer satisfies this". A classic
+        # requirement carries the App the rule pins whenever the rule
+        # configuration (`BranchProtectionRule`, Administration:read) was
+        # read. Only the projection fallback, `RefUpdateRule`, which exposes
+        # bare strings, models an unreadable pinning as any-producer;
+        # `classic_source` says which one answered, so a caller that acts
+        # under a bypassing credential can refuse the projection.
         requirements: (if $known
-                       then ([ $classic[] | { context: ., app_id: null } ]
-                             + $rulesets) | unique
+                       then ($classic_req + $rulesets) | unique
                        else [] end),
+        classic_source: (if $known then $classic_source else null end),
         surfaces: $surfaces,
         errors: $errors }
   '

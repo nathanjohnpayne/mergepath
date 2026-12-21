@@ -282,6 +282,32 @@ jobs:
             exit 1
           }
 
+          # withdraw_armed_auto_merge: an auto-merge request armed by an
+          # earlier run survives pushes by write collaborators, and GitHub
+          # completes it the moment its own requirements are satisfied, even
+          # while a repository-specific check this workflow waits for is still
+          # missing or failing (wave audit of 04d0c824). Withdraw it, and read
+          # it back as withdrawn, before the approval below; this workflow re-arms only
+          # after its own verification. Any read or write that fails exits.
+          withdraw_armed_auto_merge() {
+            local armed
+            if ! armed=$(gh pr view "$PR_URL" --json autoMergeRequest --jq 'if .autoMergeRequest == null then "false" else "true" end'); then
+              echo "::error::Could not read whether $PR_URL has an armed auto-merge request; refusing to continue."
+              exit 1
+            fi
+            [ "$armed" = true ] || return 0
+            if ! gh pr merge --disable-auto "$PR_URL"; then
+              echo "::error::Could not withdraw the auto-merge request armed on $PR_URL; refusing to continue."
+              exit 1
+            fi
+            if ! armed=$(gh pr view "$PR_URL" --json autoMergeRequest --jq 'if .autoMergeRequest == null then "false" else "true" end') \
+                || [ "$armed" != false ]; then
+              echo "::error::The auto-merge request on $PR_URL does not read back as withdrawn; refusing to continue."
+              exit 1
+            fi
+            echo "::notice::Withdrew the auto-merge request armed by an earlier run; it is re-armed only after this run verifies the head."
+          }
+
           has_human_hold() {
             local labels
             if ! labels=$(gh pr view "$PR_URL" --json labels --jq '.labels[].name'); then
@@ -380,6 +406,7 @@ jobs:
             exit 1
           fi
           require_dependabot_provenance "$APPROVE_SHA"
+          withdraw_armed_auto_merge
           REVIEW_ID=$(GH_TOKEN="$REVIEWER_TOKEN" gh api -X POST "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" \
             -f commit_id="$APPROVE_SHA" -f event=APPROVE --jq .id)
 
@@ -799,9 +826,14 @@ jobs:
             # configuration (#2614). An older copy reads only the viewer-
             # scoped projection, which an administrator receives empty, and
             # would answer "nothing required" for this token.
+            # It must also read the App each classic context is pinned to
+            # (`requiredStatusChecks`, wave audit of 04d0c824): an older copy
+            # models every classic rule as any-producer, so a same-named check
+            # from another App would satisfy it here while GitHub would not.
             if [ ! -r scripts/lib/branch-requirements.sh ] || \
-               ! grep -Fq 'branchProtectionRule' scripts/lib/branch-requirements.sh; then
-              report_required_contexts_refusal "$sha" "The contexts branch protection requires could not be read: scripts/lib/branch-requirements.sh in the base checkout is missing or predates #2614. Propagate the scripts/lib kit, then rerun."
+               ! grep -Fq 'branchProtectionRule' scripts/lib/branch-requirements.sh || \
+               ! grep -Fq 'requiredStatusChecks' scripts/lib/branch-requirements.sh; then
+              report_required_contexts_refusal "$sha" "The contexts branch protection requires could not be read: scripts/lib/branch-requirements.sh in the base checkout is missing or predates the classic App-identity read. Propagate the scripts/lib kit, then rerun."
             fi
             # shellcheck source=/dev/null
             . scripts/lib/branch-requirements.sh
@@ -810,6 +842,12 @@ jobs:
             if [ "$state" != "known" ]; then
               errors=$(printf '%s' "$json" | jq -r '(.errors // []) | join("; ")' 2>/dev/null || true)
               report_required_contexts_refusal "$sha" "The contexts branch protection requires on \`$DEFAULT_BRANCH\` could not be read, so they cannot be shown successful: ${errors:-no result from the resolver}."
+            fi
+            # The merge runs under a credential that bypasses protection, so
+            # the classic rule must have come from its configuration, which
+            # names each context's App; the projection carries bare names.
+            if [ "$(printf '%s' "$json" | jq -r '.classic_source // "none"' 2>/dev/null || echo none)" != configuration ]; then
+              report_required_contexts_refusal "$sha" "The classic protection on \`$DEFAULT_BRANCH\` was not read from its configuration, so the App each required context must come from cannot be determined."
             fi
             BRANCH_REQUIREMENTS_FILE=$(mktemp)
             printf '%s\n' "$json" >"$BRANCH_REQUIREMENTS_FILE"
@@ -1097,6 +1135,59 @@ jobs:
           fi
 
 
+          # withdraw_armed_auto_merge: an auto-merge request armed by an
+          # earlier run survives pushes by write collaborators, and GitHub
+          # completes it the moment its own requirements are satisfied, even
+          # while a repository-specific check this workflow waits for is still
+          # missing or failing (wave audit of 04d0c824). Withdraw it, and read
+          # it back as withdrawn, before the required-check wait; this workflow re-arms only
+          # after its own verification. Any read or write that fails exits.
+          withdraw_armed_auto_merge() {
+            local armed
+            if ! armed=$(gh pr view "$PR_URL" --json autoMergeRequest --jq 'if .autoMergeRequest == null then "false" else "true" end'); then
+              echo "::error::Could not read whether $PR_URL has an armed auto-merge request; refusing to continue."
+              exit 1
+            fi
+            [ "$armed" = true ] || return 0
+            if ! gh pr merge --disable-auto "$PR_URL"; then
+              echo "::error::Could not withdraw the auto-merge request armed on $PR_URL; refusing to continue."
+              exit 1
+            fi
+            if ! armed=$(gh pr view "$PR_URL" --json autoMergeRequest --jq 'if .autoMergeRequest == null then "false" else "true" end') \
+                || [ "$armed" != false ]; then
+              echo "::error::The auto-merge request on $PR_URL does not read back as withdrawn; refusing to continue."
+              exit 1
+            fi
+            echo "::notice::Withdrew the auto-merge request armed by an earlier run; it is re-armed only after this run verifies the head."
+          }
+
+          # verify_required_checks_now <sha>: the wait above can last twenty
+          # minutes, a merge retry can follow a base-branch race, and the
+          # accounting gate before the fallback squash takes time of its own.
+          # A context newly required in that interval, a required check that
+          # restarted or failed, or a blocking label added since would all be
+          # invisible to the verdict the wait reached. So immediately before
+          # every merge attempt, re-resolve the branch requirements and run one
+          # verification pass and one label read on the pinned head; anything
+          # but green refuses (wave audit of 04d0c824).
+          verify_required_checks_now() {
+            local sha=$1 rc=0 verify_out
+            refuse_if_label_held "$sha"
+            if [ "$HELD_FOR_REVIEW" -ne 0 ]; then
+              report_required_contexts_refusal "$sha" "This PR is approved on \`$sha\` but carries \`needs-external-review\` immediately before the merge, which keeps the required \`Label Gate\` check red by design." "" \
+                "Nothing re-arms auto-merge when the label clears: once it is removed, re-run [the workflow run](${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/${GITHUB_RUN_ID:-}), or merge the PR as the author identity."
+            fi
+            resolve_branch_requirements "$sha"
+            verify_out=$(bash scripts/required-head-checks.sh --repo "$GITHUB_REPOSITORY" --verify --sha "$sha" \
+              --branch-requirements "$BRANCH_REQUIREMENTS_FILE") || rc=$?
+            [ -z "$verify_out" ] || printf '%s\n' "$verify_out"
+            if [ "$rc" -ne 0 ]; then
+              report_required_contexts_refusal "$sha" "Immediately before the merge, the required checks on \`$sha\` no longer all read successful (verifier exit $rc). Not successful at that check:" \
+                "$(printf '%s\n' "$verify_out" | sed -n 's/^required-head-checks: WAIT \(.*\) (\([a-z]*\))$/- \1: \2/p')"
+            fi
+            echo "::notice::Re-verified the branch requirements, the required checks and the blocking labels on $sha immediately before the merge."
+          }
+
           # The approve job approved APPROVED_SHA and read that approval
           # back. Merge only that head, and only while the approval still
           # stands: the head can move, and a review can be dismissed or
@@ -1142,6 +1233,7 @@ jobs:
           FIRST_HEAD=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)
           require_exact_head_approval "$FIRST_HEAD"
 
+          withdraw_armed_auto_merge
           require_current_head_checks_success
           require_dependabot_provenance "$CURRENT_HEAD_SHA"
           require_exact_head_approval "$CURRENT_HEAD_SHA"
@@ -1188,6 +1280,7 @@ jobs:
             fi
             # Last base and approval read before the write: --match-head-commit
             # pins only the head.
+            verify_required_checks_now "$CURRENT_HEAD_SHA"
             require_exact_head_approval "$CURRENT_HEAD_SHA"
             set +e
             AUTO_STDERR=$(GH_TOKEN="$AUTHOR_MERGE_TOKEN" gh pr merge --squash --auto --match-head-commit "$CURRENT_HEAD_SHA" "$PR_URL" 2>&1 1>/dev/null)
@@ -1282,6 +1375,7 @@ jobs:
                 echo "::notice::PR carries human-hold immediately before the fallback squash; skipping Dependabot auto-merge until the human removes the label."
                 exit 0
               fi
+              verify_required_checks_now "$CURRENT_HEAD_SHA"
               require_exact_head_approval "$CURRENT_HEAD_SHA"
               GH_TOKEN="$AUTHOR_MERGE_TOKEN" gh pr merge --squash --match-head-commit "$CURRENT_HEAD_SHA" "$PR_URL"
             else

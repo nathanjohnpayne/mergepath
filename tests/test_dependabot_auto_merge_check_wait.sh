@@ -1214,22 +1214,25 @@ chmod +x "$RETRY_DIR/bin/gh"
 # scripts/lib/branch-requirements.sh before it polls. This stub stands in for
 # the resolver: it logs the token and arguments it was called with and prints
 # BR_STUB_JSON_FILE (default: a known, empty requirement list). Its comment
-# names branchProtectionRule, which the workflow requires the resolver to read
-# (#2614); pass "stale" to write a copy without it.
+# names branchProtectionRule and requiredStatusChecks, which the workflow
+# requires the resolver to read (#2614, and the classic App identity of the
+# wave audit of 04d0c824); pass "stale" to write a copy without them.
 write_stub_branch_lib() {  # <repo dir> [stale]
   mkdir -p "$1/scripts/lib"
   if [ "${2:-}" = stale ]; then
     printf '%s\n' '# A resolver older than #2614.' >"$1/scripts/lib/branch-requirements.sh"
   else
-    printf '%s\n' '# Test stub; the real resolver reads branchProtectionRule (#2614).' >"$1/scripts/lib/branch-requirements.sh"
+    printf '%s\n' '# Test stub; the real resolver reads branchProtectionRule (#2614) and its requiredStatusChecks.' >"$1/scripts/lib/branch-requirements.sh"
   fi
   cat >>"$1/scripts/lib/branch-requirements.sh" <<'LIB'
 br_required_checks() {
   printf '%s|%s %s\n' "${GH_TOKEN:-<unset>}" "$1" "$2" >>"${BR_STUB_LOG:-/dev/null}"
-  if [ -n "${BR_STUB_JSON_FILE:-}" ]; then
+  if [ -n "${BR_STUB_JSON_LATE:-}" ] && [ "$(wc -l <"${BR_STUB_LOG:-/dev/null}")" -gt 1 ]; then
+    cat "$BR_STUB_JSON_LATE"
+  elif [ -n "${BR_STUB_JSON_FILE:-}" ]; then
     cat "$BR_STUB_JSON_FILE"
   else
-    printf '%s\n' '{"state":"known","partial":false,"contexts":[],"requirements":[],"surfaces":["classic","rulesets"],"errors":[]}'
+    printf '%s\n' '{"state":"known","partial":false,"contexts":[],"requirements":[],"classic_source":"configuration","surfaces":["classic","rulesets"],"errors":[]}'
   fi
 }
 LIB
@@ -1297,7 +1300,8 @@ fi
 awk '/^[[:space:]]*AUTO_MAX_ATTEMPTS=/{f=1} f{print} f && /^[[:space:]]*done[[:space:]]*$/{exit}' \
   "$WORKFLOW" >"$RETRY_DIR/auto-loop.sh"
 if grep -Fq 'gh pr merge --squash --auto' "$RETRY_DIR/auto-loop.sh" \
-   && grep -Fq 'require_exact_head_approval "$CURRENT_HEAD_SHA"' "$RETRY_DIR/auto-loop.sh"; then
+   && grep -Fq 'require_exact_head_approval "$CURRENT_HEAD_SHA"' "$RETRY_DIR/auto-loop.sh" \
+   && grep -Fq 'verify_required_checks_now "$CURRENT_HEAD_SHA"' "$RETRY_DIR/auto-loop.sh"; then
   pass "#2932: extracted the live --auto retry loop"
 else
   fail "#2932: could not extract the --auto retry loop"
@@ -1305,12 +1309,18 @@ fi
 
 run_auto() {
   printf '%s\n' "$@" >"$RETRY_DIR/merge-script"
-  : >"$RETRY_DIR/merge.log"; : >"$RETRY_DIR/approval.log"
+  : >"$RETRY_DIR/merge.log"; : >"$RETRY_DIR/approval.log"; : >"$RETRY_DIR/verify-now.log"
   ( PATH="$RETRY_DIR/bin:$PATH" RETRY_DIR="$RETRY_DIR" AUTHOR_MERGE_TOKEN=t \
       PR_URL=https://example.invalid/pr/1 CURRENT_HEAD_SHA=retry-head AUTO_MERGE_RETRY_SECONDS=0 \
       bash -c 'set -e
         has_human_hold() { [ -n "${HOLD_AFTER:-}" ] && [ "$(wc -l <"$RETRY_DIR/merge.log")" -ge "$HOLD_AFTER" ]; }
         require_exact_head_approval() { echo "$1" >>"$RETRY_DIR/approval.log"; }
+        verify_required_checks_now() {
+          echo "$1" >>"$RETRY_DIR/verify-now.log"
+          if [ -n "${REFUSE_VERIFY_AFTER:-}" ] && [ "$(wc -l <"$RETRY_DIR/verify-now.log")" -gt "$REFUSE_VERIFY_AFTER" ]; then
+            echo "verify refused"; exit 1
+          fi
+        }
         . "$1"; echo "AUTO_RC=$AUTO_RC"' _ "$RETRY_DIR/auto-loop.sh" ) 2>&1
 }
 RACE='GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)'
@@ -1318,8 +1328,9 @@ RACE='GraphQL: Base branch was modified. Review and try the merge again. (mergeP
 out=$(run_auto "$RACE" ok)
 if grep -Fq 'AUTO_RC=0' <<<"$out" && [ "$(wc -l <"$RETRY_DIR/merge.log")" -eq 2 ] \
    && [ "$(wc -l <"$RETRY_DIR/approval.log")" -eq 2 ] \
+   && [ "$(grep -c '^retry-head$' "$RETRY_DIR/verify-now.log")" -eq 2 ] \
    && grep -Fq -- '--match-head-commit retry-head' "$RETRY_DIR/merge.log"; then
-  pass "#2932: 'Base branch was modified' is retried, re-reading the approval before each attempt"
+  pass "#2932: 'Base branch was modified' is retried, re-reading the approval and re-verifying the head before each attempt"
 else
   fail "#2932: the base-modified race must be retried with an approval re-read: $out"
 fi
@@ -1344,6 +1355,16 @@ if [ "$rc" -eq 0 ] && grep -Fq 'human-hold before the --auto retry' <<<"$out" \
   pass "#2932: a human-hold added between attempts stops the retry"
 else
   fail "#2932: the retry must re-read human-hold (rc=$rc): $out"
+fi
+
+# Wave audit of 04d0c824: a retry after a base-branch race re-verifies the
+# requirements, checks and labels; a refusal there stops before the write.
+out=$(REFUSE_VERIFY_AFTER=1 run_auto "$RACE" ok) && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] && grep -Fq 'verify refused' <<<"$out" && ! grep -Fq 'AUTO_RC=' <<<"$out" \
+   && [ "$(wc -l <"$RETRY_DIR/merge.log")" -eq 1 ]; then
+  pass "wave audit: a retry whose re-verification refuses issues no further merge"
+else
+  fail "wave audit: the --auto retry must re-verify before each attempt (rc=$rc): $out"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1394,7 +1415,7 @@ rhc_run_line() {  # <name> <status> <conclusion> <suite> <app> [started_at]
 known_reqs() {  # <requirement json>... -> a known br_required_checks result
   jq -nc --argjson reqs "$(printf '%s\n' "$@" | jq -s '.')" \
     '{state:"known", partial:false, contexts:($reqs | map(.context) | unique), requirements:$reqs,
-      surfaces:["classic","rulesets"], errors:[]}'
+      classic_source:"configuration", surfaces:["classic","rulesets"], errors:[]}'
 }
 REQ_CODEX='{"context":"Codex P1 unresolved threads","app_id":null}'
 REQ_LABEL='{"context":"Label Gate","app_id":null}'
@@ -1535,6 +1556,51 @@ else
   fail "#2722: known empty requirement list (rc=$RHC_RC): $RHC_OUT"
 fi
 
+# Wave audit of 04d0c824: a Checks-API publication (app github-actions, empty
+# external_id) shares the head's first suite, which can map to the same
+# workflow as a later job-native run. The two lineages are judged apart, so a
+# native success cannot mask a published failure.
+printf '%s\n' '{"suite":1,"wf":10}' '{"suite":2,"wf":20}' '{"suite":3,"wf":30}' '{"suite":4,"wf":10}' >"$RHC_DIR/suites.jsonl"
+rhc_lineage_line() {  # <name> <conclusion> <suite> <external_id> <started_at>
+  jq -nc --arg n "$1" --arg c "$2" --argjson suite "$3" --arg ext "$4" --arg t "$5" \
+    '{name:$n, status:"completed", conclusion:$c, suite:$suite, started_at:$t, app:15368, app_slug:"github-actions", external_id:$ext}'
+}
+{
+  rhc_run_line lint completed success 1 15368
+  rhc_lineage_line "Merge clearance gate" failure 1 "" 2026-11-01T00:00:00Z
+  rhc_lineage_line "Merge clearance gate" success 4 "5f0c1d2e-native" 2026-11-01T00:05:00Z
+} >"$RHC_DIR/runs.jsonl"
+: >"$RHC_DIR/statuses.jsonl"
+rhc_run "$(known_reqs '{"context":"Merge clearance gate","app_id":null}')"
+if [ "$RHC_RC" -eq 1 ] && grep -Fq 'WAIT Merge clearance gate (required by the branch rules) (failed)' <<<"$RHC_OUT"; then
+  pass "wave audit: a later native success in the same workflow cannot mask a failed Checks-API publication"
+else
+  fail "wave audit: Checks-API lineage masked by a native run (rc=$RHC_RC): $RHC_OUT"
+fi
+{
+  rhc_run_line lint completed success 1 15368
+  rhc_lineage_line "Merge clearance gate" success 1 "" 2026-11-01T00:00:00Z
+  rhc_lineage_line "Merge clearance gate" success 4 "5f0c1d2e-native" 2026-11-01T00:05:00Z
+} >"$RHC_DIR/runs.jsonl"
+rhc_run "$(known_reqs '{"context":"Merge clearance gate","app_id":null}')"
+if [ "$RHC_RC" -eq 0 ] && grep -Fq 'OK   Merge clearance gate (required by the branch rules)' <<<"$RHC_OUT"; then
+  pass "wave audit: both lineages green verify"
+else
+  fail "wave audit: both lineages green (rc=$RHC_RC): $RHC_OUT"
+fi
+printf '%s\n' '{"suite":1,"wf":10}' '{"suite":2,"wf":20}' '{"suite":3,"wf":30}' >"$RHC_DIR/suites.jsonl"
+
+# Wave audit of 04d0c824: commit status contexts are case-insensitive on
+# GitHub, so a newer failing `ci` replaces an older successful `CI`.
+printf '%s\n' "$(rhc_run_line lint completed success 1 15368)" >"$RHC_DIR/runs.jsonl"
+printf '%s\n' '{"context":"CI","state":"success","id":5}' '{"context":"ci","state":"failure","id":6}' >"$RHC_DIR/statuses.jsonl"
+rhc_run "$(known_reqs '{"context":"CI","app_id":null}')"
+if [ "$RHC_RC" -eq 1 ] && grep -Fq 'WAIT CI (required by the branch rules) (failed)' <<<"$RHC_OUT"; then
+  pass "wave audit: the newest status of any casing decides a required status context"
+else
+  fail "wave audit: case-sensitive status match (rc=$RHC_RC): $RHC_OUT"
+fi
+
 # ---------------------------------------------------------------------------
 # #2722 (2): the whole merge step, run as Actions runs it, against a sandbox
 # holding the base checkout's pieces: the real libs, the real
@@ -1605,12 +1671,17 @@ case "$1 ${2:-}" in
         # The label clears once the verifier has run MS_LABEL_CLEARS_AT_POLL times.
         [ -z "${MS_LABEL_CLEARS_AT_POLL:-}" ] || [ "$(wc -l <"$MS/polls")" -lt "$MS_LABEL_CLEARS_AT_POLL" ] || labels="" ;;
     esac
-    jq -n --arg h "$head" --arg labels "$labels" --arg armed "${MS_ARMED:-false}" '
+    # A withdrawn request reads back as withdrawn (wave audit of 04d0c824).
+    armed=${MS_ARMED:-false}
+    [ ! -f "$MS/disarmed" ] || armed=false
+    jq -n --arg h "$head" --arg labels "$labels" --arg armed "$armed" '
       {headRefOid:$h, baseRefName:"main",
        labels:($labels | split(",") | map(select(length > 0) | {name:.})),
        autoMergeRequest:(if $armed == "true" then {enabledAt:"2026-11-01T00:00:00Z"} else null end)}' \
       | jq -r "$jq_expr" ;;
-  "pr merge") printf '%s|%s\n' "${GH_TOKEN:-<unset>}" "$*" >>"$MS/merge.log" ;;
+  "pr merge")
+    printf '%s|%s\n' "${GH_TOKEN:-<unset>}" "$*" >>"$MS/merge.log"
+    case "$*" in *--disable-auto*) touch "$MS/disarmed" ;; esac ;;
   "api --paginate")
     case "$3" in
       "repos/owner/repo/pulls/1/commits?per_page=100") cat "$MS/commits.json" ;;
@@ -1651,11 +1722,11 @@ printf '%s\n' "$MS_REQS" >"$MS/requirements-known.json"
 printf '%s\n' '{"state":"unknown","partial":true,"contexts":[],"requirements":[],"surfaces":["rulesets"],"errors":["classic: classic projection completeness unproven for this viewer"]}' >"$MS/requirements-unknown.json"
 
 run_merge_step() {  # env overrides via the caller; sets MS_RC and MS_OUT
-  : >"$MS/gh.log"; : >"$MS/merge.log"; : >"$MS/br.log"; : >"$MS/polls"; : >"$MS/sleeps"; : >"$MS/label-reads"; rm -f "$MS/comment-writes" "$MS/moved"
+  : >"$MS/gh.log"; : >"$MS/merge.log"; : >"$MS/br.log"; : >"$MS/polls"; : >"$MS/sleeps"; : >"$MS/label-reads"; rm -f "$MS/comment-writes" "$MS/moved" "$MS/disarmed"
   [ -f "$MS/comments.json" ] || printf '[]\n' >"$MS/comments.json"
   set +e
   MS_OUT=$(cd "$MS/repo" && PATH="$MS/bin:$PATH" MS="$MS" MS_HEAD="$MS_HEAD" MS_NEW_HEAD="$MS_NEW_HEAD" \
-    BR_STUB_LOG="$MS/br.log" BR_STUB_JSON_FILE="${MS_REQ_FILE:-$MS/requirements-known.json}" \
+    BR_STUB_LOG="$MS/br.log" BR_STUB_JSON_FILE="${MS_REQ_FILE:-$MS/requirements-known.json}" BR_STUB_JSON_LATE="${MS_REQ_LATE_FILE:-}" \
     GITHUB_REPOSITORY=owner/repo GITHUB_SERVER_URL=https://github.com GITHUB_RUN_ID=4242 \
     PR_URL=https://github.com/owner/repo/pull/1 PR_NUMBER=1 \
     APPROVED_SHA="$MS_HEAD" APPROVED_BY=nathanpayne-deps DEFAULT_BRANCH=main \
@@ -1747,12 +1818,32 @@ fi
 write_stub_branch_lib "$MS/repo" stale
 run_merge_step
 if [ "$MS_RC" -ne 0 ] && ! squash_issued && [ ! -s "$MS/br.log" ] \
-   && grep -Fq 'missing or predates #2614' "$MS/comment-writes"; then
+   && grep -Fq 'missing or predates the classic App-identity read' "$MS/comment-writes"; then
   pass "#2722: a stale resolver in the base checkout refuses the merge without being trusted"
 else
   fail "#2722: stale resolver (rc=$MS_RC) br.log=$(cat "$MS/br.log"): $MS_OUT"
 fi
+# Wave audit of 04d0c824: a #2614-era resolver reads the configuration but
+# models every classic rule as any-producer; it is refused the same way.
+printf '%s\n' '# A #2614 resolver: reads branchProtectionRule, not its App identities.' >"$MS/repo/scripts/lib/branch-requirements.sh"
+run_merge_step
+if [ "$MS_RC" -ne 0 ] && ! squash_issued && [ ! -s "$MS/br.log" ] \
+   && grep -Fq 'missing or predates the classic App-identity read' "$MS/comment-writes"; then
+  pass "wave audit: a resolver that cannot read classic App identities is refused without being trusted"
+else
+  fail "wave audit: pre-App-identity resolver (rc=$MS_RC) br.log=$(cat "$MS/br.log"): $MS_OUT"
+fi
 write_stub_branch_lib "$MS/repo"
+# A known result whose classic rule came from the projection carries no App
+# identity, so the bypassing merge refuses it.
+jq -c '.classic_source = "projection"' "$MS/requirements-known.json" >"$MS/requirements-projection.json"
+MS_REQ_FILE="$MS/requirements-projection.json" run_merge_step
+if [ "$MS_RC" -ne 0 ] && ! squash_issued \
+   && grep -Fq 'was not read from its configuration, so the App each required context must come from cannot be determined' "$MS/comment-writes"; then
+  pass "wave audit: classic requirements read from the projection refuse the merge"
+else
+  fail "wave audit: projection-sourced classic requirements (rc=$MS_RC) merge.log=$(cat "$MS/merge.log"): $MS_OUT"
+fi
 
 # human-hold still stops the merge job before any wait, read or comment.
 MS_LABELS=human-hold run_merge_step
@@ -1763,15 +1854,17 @@ else
   fail "#2722: human-hold path changed (rc=$MS_RC): $MS_OUT"
 fi
 
-# The head moves while the checks are pending: this run neither comments nor
-# withdraws anything, and leaves the new head to its own run.
+# The head moves while the checks are pending: this run does not comment and
+# leaves the new head to its own run. The armed request was already withdrawn
+# before the wait (wave audit of 04d0c824), and nothing else is written.
 {
   rhc_run_line lint completed success 1 15368
 } >"$MS/runs.jsonl"
 MS_ARMED=true MS_MOVE_ON_CHECK_READ=1 run_merge_step
-if [ "$MS_RC" -eq 0 ] && [ ! -s "$MS/merge.log" ] && [ ! -f "$MS/comment-writes" ] \
+if [ "$MS_RC" -eq 0 ] && [ "$(cat "$MS/merge.log")" = 'workflow-token|pr merge --disable-auto https://github.com/owner/repo/pull/1' ] \
+   && [ ! -f "$MS/comment-writes" ] \
    && grep -Fq "PR head moved from $MS_HEAD to $MS_NEW_HEAD" <<<"$MS_OUT"; then
-  pass "#2722: a head that moved during the wait ends the run quietly, without a comment or a withdrawal"
+  pass "#2722: a head that moved during the wait ends the run quietly, without a comment, after the up-front withdrawal"
 else
   fail "#2722: moved head during the wait (rc=$MS_RC) merge.log=$(cat "$MS/merge.log"): $MS_OUT"
 fi
@@ -1827,7 +1920,8 @@ printf '[]\n' >"$MS/comments.json"
 # human-hold keeps its own path when it appears after the job's first label
 # read: the wait's label check stops quietly, with no comment and no read.
 MS_LATE_LABELS=human-hold,needs-external-review MS_ARMED=true run_merge_step
-if [ "$MS_RC" -eq 0 ] && [ ! -s "$MS/merge.log" ] && [ ! -f "$MS/comment-writes" ] \
+if [ "$MS_RC" -eq 0 ] && [ "$(cat "$MS/merge.log")" = 'workflow-token|pr merge --disable-auto https://github.com/owner/repo/pull/1' ] \
+   && [ ! -f "$MS/comment-writes" ] \
    && [ "$(check_state_reads)" -eq 0 ] && [ ! -s "$MS/br.log" ] \
    && grep -Fq 'PR carries human-hold; skipping Dependabot auto-merge' <<<"$MS_OUT"; then
   pass "#2722: a human-hold seen by the wait's label check keeps the no-read, no-comment human-hold path"
@@ -1852,8 +1946,9 @@ MS_LABELS=needs-external-review MS_LABEL_CLEARS_AT_POLL=3 MS_WAIT=1200 MS_POLL=1
 if [ "$MS_RC" -eq 0 ] \
    && grep -Fxq "author-token|pr merge --squash --auto --match-head-commit $MS_HEAD https://github.com/owner/repo/pull/1" "$MS/merge.log" \
    && [ "$(wc -l <"$MS/merge.log")" -eq 1 ] && [ ! -f "$MS/comment-writes" ] \
-   && [ "$(wc -l <"$MS/polls")" -eq 3 ] && [ "$(paste -sd' ' "$MS/sleeps")" = "15 30" ] \
-   && grep -Fq 'needs-external-review is still present; waiting' <<<"$MS_OUT"; then
+   && [ "$(wc -l <"$MS/polls")" -eq 4 ] && [ "$(paste -sd' ' "$MS/sleeps")" = "15 30" ] \
+   && grep -Fq 'needs-external-review is still present; waiting' <<<"$MS_OUT" \
+   && grep -Fq "Re-verified the branch requirements, the required checks and the blocking labels on $MS_HEAD immediately before the merge." <<<"$MS_OUT"; then
   pass "#2722: needs-external-review cleared mid-wait with every check green merges once the label is gone, with no comment"
 else
   fail "#2722: needs-external-review cleared mid-wait (rc=$MS_RC) polls=$(wc -l <"$MS/polls") naps=$(paste -sd' ' "$MS/sleeps") merge.log=$(cat "$MS/merge.log"): $MS_OUT"
@@ -1939,7 +2034,7 @@ rhc_run_line "Codex P1 unresolved threads" completed success 2 15368 >>"$MS/runs
 MS_WAIT=1200 MS_POLL=15 MS_GREEN_AFTER=5 run_merge_step
 last_poll=$(awk '/actions\/runs\?head_sha=/{n++} n == 6' "$MS/gh.log")
 if [ "$MS_RC" -eq 0 ] && grep -Fxq "author-token|pr merge --squash --auto --match-head-commit $MS_HEAD https://github.com/owner/repo/pull/1" "$MS/merge.log" \
-   && [ "$(wc -l <"$MS/polls")" -eq 6 ] && [ "$(paste -sd' ' "$MS/sleeps")" = "15 30 60 120 120" ] \
+   && [ "$(wc -l <"$MS/polls")" -eq 7 ] && [ "$(paste -sd' ' "$MS/sleeps")" = "15 30 60 120 120" ] \
    && grep -Fq 'check_name=lint' <<<"$last_poll" \
    && grep -Fq 'check_name=Codex P1 unresolved threads' <<<"$last_poll" \
    && grep -Fq 'check_name=Merge clearance gate' <<<"$last_poll" \
@@ -1947,6 +2042,20 @@ if [ "$MS_RC" -eq 0 ] && grep -Fxq "author-token|pr merge --squash --auto --matc
   pass "#2722: a context that posts during the backoff merges on the next poll, which re-read every required context"
 else
   fail "#2722: late context (rc=$MS_RC) polls=$(wc -l <"$MS/polls") naps=$(paste -sd' ' "$MS/sleeps") merge.log=$(cat "$MS/merge.log")"
+fi
+
+# Wave audit of 04d0c824: the wait ends green, but by the merge the branch
+# requires a context that was not required when the wait began. The pre-merge
+# re-resolution sees it, and nothing merges.
+jq -c '.requirements += [{"context":"Newly required","app_id":null}] | .contexts += ["Newly required"]' \
+  "$MS/requirements-known.json" >"$MS/requirements-late.json"
+MS_REQ_LATE_FILE="$MS/requirements-late.json" MS_GREEN_AFTER=0 MS_WAIT=1200 MS_POLL=15 run_merge_step
+if [ "$MS_RC" -ne 0 ] && ! squash_issued && [ "$(wc -l <"$MS/br.log")" -eq 2 ] \
+   && grep -Fq 'Immediately before the merge, the required checks on' "$MS/comment-writes" \
+   && grep -Fq -- '- Newly required (required by the branch rules): absent' "$MS/comment-writes"; then
+  pass "wave audit: a context newly required after the wait is re-resolved before the merge and refuses it"
+else
+  fail "wave audit: late-required context (rc=$MS_RC) br=$(wc -l <"$MS/br.log") merge.log=$(cat "$MS/merge.log"): $(cat "$MS/comment-writes" 2>/dev/null) $MS_OUT"
 fi
 
 echo "test_dependabot_auto_merge_check_wait: $PASS passed, $FAIL failed"
