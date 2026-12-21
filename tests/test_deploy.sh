@@ -469,7 +469,7 @@ run_guard3() {  # <tag> <repo> [env assignments...] -- sets G2_RC, as run_guard2
   (
     cd "$repo" || exit 99
     unset DEPLOY_ALLOW_DIRTY
-    env "$@" PATH="$STUB_DIR:$PATH" OFD_LOG="$WORKDIR/$tag.ofd" \
+    env PATH="$STUB_DIR:$PATH" OFD_LOG="$WORKDIR/$tag.ofd" "$@" \
       bash "$SCRIPT" --force --skip-cf-purge ${G3_SKIP_BUILD---skip-build}
   ) >"$WORKDIR/$tag.out" 2>"$WORKDIR/$tag.err"
   G2_RC=$?
@@ -516,7 +516,7 @@ expect_g2 refused case16 "after-build: a credential the build wrote into dist/ r
 # Case 17: DEPLOY_ALLOW_DIRTY=1 is the break-glass for this check too.
 run_guard3 case17 "$B14" DEPLOY_ALLOW_DIRTY=1
 expect_g2 deployed case17 "ignored-allow-dirty: DEPLOY_ALLOW_DIRTY=1 deploys with a logged banner" \
-  'DEPLOY_ALLOW_DIRTY=1: deploying with ignored files Hosting will upload' 'public/service-account.json'
+  'DEPLOY_ALLOW_DIRTY=1: deploying with untracked or ignored files Hosting will upload' 'public/service-account.json'
 
 # Case 18: an unparseable firebase.json refuses; the upload set is unknown.
 B18="$WORKDIR/case18-bad-firebase-json"
@@ -579,6 +579,36 @@ mkdir -p "$B22/dist"
 echo 'export X=1' >"$B22/dist/.envrc"
 run_guard3 case22 "$B22"
 expect_g2 refused case22 "envrc: dist/.envrc matches the documented .env* pattern" 'dist/.envrc'
+
+# Case 23 (CodeRabbit on #3046): a build that writes a credential into a
+# Hosting directory no .gitignore covers is refused after the build.
+B23="$WORKDIR/case23-unignored-build-output"
+init_hosting_repo "$B23"
+grep -v '^dist/$' "$B23/.gitignore" | grep -v '^service-account.json$' >"$B23/.gitignore.new"
+mv "$B23/.gitignore.new" "$B23/.gitignore"
+git -C "$B23" commit --quiet -am "dist not ignored"
+G3_SKIP_BUILD="" run_guard3 case23 "$B23" BUILD_CMD='mkdir -p dist && echo k >dist/service-account.json && echo hi >dist/index.html'
+expect_g2 refused case23 "unignored-build-output: a credential the build writes into an un-ignored dist/ refuses after the build" \
+  'sit in a Hosting public directory (after the build)' 'dist/service-account.json' '!dist/index.html'
+
+# Case 24: a failed tracked-file read fails closed instead of treating a
+# source directory as build output. A git shim fails only that read.
+B24="$WORKDIR/case24-tracked-read-fails"
+init_hosting_repo "$B24"
+touch "$B24/public/.DS_Store"
+printf '%s\n' '.DS_Store' >>"$B24/.gitignore"
+git -C "$B24" commit --quiet -am "ignore .DS_Store"
+mkdir -p "$WORKDIR/case24-bin"
+REAL_GIT="$(command -v git)"
+cat >"$WORKDIR/case24-bin/git" <<SHIM
+#!/usr/bin/env bash
+if [ "\$*" = "ls-files -- public" ]; then echo "fatal: index.lock held" >&2; exit 128; fi
+exec "$REAL_GIT" "\$@"
+SHIM
+chmod +x "$WORKDIR/case24-bin/git"
+run_guard3 case24 "$B24" PATH="$WORKDIR/case24-bin:$STUB_DIR:$PATH"
+expect_g2 refused case24 "tracked-read-fails: a failed tracked-file read refuses rather than downgrading public/ to build output" \
+  'index.lock held' '!Deploying via'
 
 # ---------------------------------------------------------------------------
 # Summary

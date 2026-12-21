@@ -230,12 +230,15 @@ hosting_targets() {
   fi
 }
 
-# undeployable_files: ignored files a Hosting public directory would upload,
-# one per line (see above for which). Paths are read NUL-delimited and
-# verbatim (`-z`), because Git otherwise quotes unusual names and a quoted
-# name would slip past the credential-name match.
+# undeployable_files: files Git does not track that a Hosting public
+# directory would upload, one per line. Ignored files follow the rules above.
+# Untracked files that are not ignored are already refused before the build
+# by the dirty-tree check, so here they are matched by credential name only:
+# that catches one a build writes into a directory no .gitignore covers.
+# Paths are read NUL-delimited and verbatim (`-z`), because Git otherwise
+# quotes unusual names and a quoted name would slip past the name match.
 undeployable_files() {
-  local targets target dir re list rel name source
+  local targets target dir re list rel name source tracked kind
   local -a ignore
   targets="$(hosting_targets)" || exit 1
   list="$(mktemp)"
@@ -246,20 +249,28 @@ undeployable_files() {
     [[ -d "$dir" ]] || continue
     ignore=()
     while IFS= read -r re; do ignore+=("$re"); done < <(jq -r '.ignore[]' <<<"$target")
+    # A failed read must not downgrade a source directory to build output.
+    tracked="$(git ls-files -- "$dir")" || { rm -f "$list"; exit 1; }
     source=false
-    [[ -z "$(git ls-files -- "$dir" | head -n 1)" ]] || source=true
-    git ls-files -z --others --ignored --exclude-standard -- "$dir" >"$list" || { rm -f "$list"; exit 1; }
-    while IFS= read -r -d '' rel; do
-      [[ "$dir" == . ]] || rel="${rel#"$dir"/}"
-      for re in ${ignore[@]+"${ignore[@]}"}; do
-        [[ "$rel" =~ $re ]] && continue 2
-      done
-      name="${rel##*/}"
-      if [[ "$source" == true ]] || \
-         [[ "$name" =~ ^(\.env.*|.*\.(pem|key|p12|pfx)|.*service[-_]account.*\.json|.*credentials.*\.json)$ ]]; then
-        if [[ "$dir" == . ]]; then printf '%s\n' "$rel"; else printf '%s/%s\n' "$dir" "$rel"; fi
+    [[ -z "$tracked" ]] || source=true
+    for kind in ignored untracked; do
+      if [[ "$kind" == ignored ]]; then
+        git ls-files -z --others --ignored --exclude-standard -- "$dir" >"$list" || { rm -f "$list"; exit 1; }
+      else
+        git ls-files -z --others --exclude-standard -- "$dir" >"$list" || { rm -f "$list"; exit 1; }
       fi
-    done <"$list"
+      while IFS= read -r -d '' rel; do
+        [[ "$dir" == . ]] || rel="${rel#"$dir"/}"
+        for re in ${ignore[@]+"${ignore[@]}"}; do
+          [[ "$rel" =~ $re ]] && continue 2
+        done
+        name="${rel##*/}"
+        if { [[ "$kind" == ignored && "$source" == true ]]; } || \
+           [[ "$name" =~ ^(\.env.*|.*\.(pem|key|p12|pfx)|.*service[-_]account.*\.json|.*credentials.*\.json)$ ]]; then
+          if [[ "$dir" == . ]]; then printf '%s\n' "$rel"; else printf '%s/%s\n' "$dir" "$rel"; fi
+        fi
+      done <"$list"
+    done
   done <<<"$targets"
   rm -f "$list"
 }
@@ -271,12 +282,12 @@ refuse_undeployable() {
   found="$(undeployable_files)" || exit 1
   [[ -n "$found" ]] || return 0
   if [[ "${DEPLOY_ALLOW_DIRTY:-0}" == "1" ]]; then
-    echo "⚠️  DEPLOY_ALLOW_DIRTY=1: deploying with ignored files Hosting will upload ($1):" >&2
+    echo "⚠️  DEPLOY_ALLOW_DIRTY=1: deploying with untracked or ignored files Hosting will upload ($1):" >&2
     printf '%s\n' "$found" >&2
     return 0
   fi
   cat >&2 <<EOF
-Refusing to deploy: ignored files sit in a Hosting public directory ($1).
+Refusing to deploy: untracked or ignored files sit in a Hosting public directory ($1).
 
 Hosting uploads every file there, ignored or not:
 $found
