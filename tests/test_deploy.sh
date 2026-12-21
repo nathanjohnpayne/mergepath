@@ -636,20 +636,17 @@ chmod +x "$WORKDIR/case26-bin/jq"
 run_guard3 case26 "$B26" PATH="$WORKDIR/case26-bin:$STUB_DIR:$PATH"
 expect_g2 deployed case26 "no-jq: the Hosting guard reads firebase.json without jq" '!jq was called'
 
-# Case 27 (CodeRabbit on #3046): a glob character class is a class, not
-# literal brackets. `credentials[prod].json` excludes credentialsp.json, but
-# Hosting uploads a file literally named credentials[prod].json.
+# Case 27 (Codex and CodeRabbit on #3046): a glob with a character class is
+# not honoured, because an ERE approximation can skip a file Hosting uploads.
+# What it names is checked instead, so the credential refuses.
 B27="$WORKDIR/case27-char-class"
 init_hosting_repo "$B27"
 mkdir -p "$B27/dist"
-echo k >"$B27/dist/credentialsp.json"
+echo k >"$B27/dist/credentials[prod].json"
 printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials[prod].json"]}]}' >"$B27/firebase.json"
 git -C "$B27" commit --quiet -am "char-class ignore"
 run_guard3 case27 "$B27"
-expect_g2 deployed case27 "char-class: ignore credentials[prod].json excludes credentialsp.json" '!credentialsp.json'
-echo k >"$B27/dist/credentials[prod].json"
-run_guard3 case27b "$B27"
-expect_g2 refused case27b "char-class-literal: a file literally named credentials[prod].json is not excluded by the class" 'dist/credentials[prod].json' '!credentialsp.json'
+expect_g2 refused case27 "char-class: a class glob is not honoured, so a literal credentials[prod].json refuses" 'dist/credentials[prod].json'
 
 # Case 28: Hosting's built-in ignores apply even with `ignore: []`.
 B28="$WORKDIR/case28-builtin-ignores"
@@ -663,32 +660,31 @@ echo log >"$B28/public/firebase-debug.log"
 run_guard3 case28 "$B28"
 expect_g2 deployed case28 "builtin-ignores: .firebase/ cache and firebase-debug.log never refuse" '!hosting.site.cache' '!firebase-debug.log'
 
-# Case 29 (CodeRabbit on #3046): a class stays inside its path segment.
-# `credentials[!x]*.json` excludes dist/credentials-prod.json but must not
-# reach dist/credentials/service-account.json (negated class, and a range
-# spanning "/").
-B29="$WORKDIR/case29-class-segment"
+# Case 29 (Codex and CodeRabbit on #3046): none of the class forms that an
+# ERE translation got wrong may skip a credential Hosting uploads: a negated
+# class or range reaching "/", a leading or literal hyphen, an empty negated
+# class, a POSIX class, or a backslash escape.
+B29="$WORKDIR/case29-unsupported-globs"
 init_hosting_repo "$B29"
 mkdir -p "$B29/dist/credentials"
-echo k >"$B29/dist/credentials-prod.json"
-printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials[!x]*.json","credentials[.-0]*.json"]}]}' >"$B29/firebase.json"
-git -C "$B29" commit --quiet -am "class ignore"
+for f in credentials/service-account.json credentials-prod.json credentials_.json credentials-x.json; do
+  echo k >"$B29/dist/$f"
+done
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials[!x]*.json","credentials[.-0]*.json","credentials[!-_]*.json","credentials[!]*.json","credentials[-a].json","credentials[[:punct:]]prod.json","credentials\\-x.json"]}]}' >"$B29/firebase.json"
+git -C "$B29" commit --quiet -am "unsupported globs"
 run_guard3 case29 "$B29"
-expect_g2 deployed case29 "class-segment: credentials[!x]*.json still excludes credentials-prod.json" '!credentials-prod.json'
-echo k >"$B29/dist/credentials/service-account.json"
-run_guard3 case29b "$B29"
-expect_g2 refused case29b "class-segment-nested: neither a negated class nor a range spanning / reaches dist/credentials/service-account.json" 'dist/credentials/service-account.json' '!credentials-prod.json'
+expect_g2 refused case29 "unsupported-globs: class and escape globs skip nothing" \
+  'dist/credentials/service-account.json' 'dist/credentials-prod.json' 'dist/credentials_.json' 'dist/credentials-x.json'
 
-# Case 30: a POSIX class makes a glob unusable here, so it is dropped and
-# what it would have excluded is checked (refuses), never silently skipped.
-B30="$WORKDIR/case30-posix-class"
+# Case 30: the supported syntax is still honoured next to a dropped glob.
+B30="$WORKDIR/case30-supported-beside-dropped"
 init_hosting_repo "$B30"
-mkdir -p "$B30/dist"
-echo k >"$B30/dist/credentials-prod.json"
-printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials[[:punct:]]prod.json"]}]}' >"$B30/firebase.json"
-git -C "$B30" commit --quiet -am "posix class ignore"
+mkdir -p "$B30/dist/keys"
+echo k >"$B30/dist/keys/site.pem"
+printf '%s\n' '{"hosting":[{"target":"site","public":"public"},{"target":"app","public":"dist","ignore":["credentials[ab].json","keys/*.pem"]}]}' >"$B30/firebase.json"
+git -C "$B30" commit --quiet -am "supported beside dropped"
 run_guard3 case30 "$B30"
-expect_g2 refused case30 "posix-class: a POSIX-class glob is dropped, so the credential it names is still checked" 'dist/credentials-prod.json'
+expect_g2 deployed case30 "supported-beside-dropped: keys/*.pem is still honoured when a class glob is dropped" '!dist/keys/site.pem'
 
 # ---------------------------------------------------------------------------
 # Summary

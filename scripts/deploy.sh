@@ -188,9 +188,10 @@ fi
 # Hosting's matcher, `**` is recursive only as a whole path segment;
 # elsewhere it is `*`, and `*` and `?` stay within one segment. Anything that
 # cannot be read fails closed: the upload set is unknown. Only node (which the
-# Firebase CLI runs on) is needed. Character classes (`[abc]`, `[!abc]`) stay
-# classes, and Hosting's built-in ignores (`.firebase/*`, firebase-debug logs)
-# apply to every target.
+# Firebase CLI runs on) is needed. A glob using a character class or a
+# backslash escape is not honoured (what it names is checked, never skipped),
+# and Hosting's built-in ignores (`.firebase/*`, firebase-debug logs) apply to
+# every target.
 hosting_targets() {
   [[ -f firebase.json ]] || return 0
   if ! command -v node >/dev/null 2>&1; then
@@ -217,39 +218,20 @@ hosting_targets() {
       } else { out += c; i++; }
     }
     const cfg = JSON.parse(out);
-    const seg = (s) => s.split(/(\*+|\?|\[[^\]\/]+\])/).map((t) =>
+    // Only the glob syntax this conversion reproduces exactly is honoured:
+    // `*`, `?` and whole-segment `**`. A glob with a character class or a
+    // backslash escape is dropped, so files it would have excluded are
+    // checked instead: an approximation could skip a file Hosting uploads,
+    // and dropping can only refuse more (Codex and CodeRabbit on #3046).
+    // Other glob syntax (braces, extglobs) is escaped as literal text, which
+    // matches no more than Hosting does.
+    const seg = (s) => s.split(/(\*+|\?)/).map((t) =>
       t.startsWith("*") ? "[^/]*" : t === "?" ? "[^/]"
-        : (t.length > 2 && t.startsWith("[") && t.endsWith("]")) ? cls(t.slice(1, -1))
         : t.replace(/[.^$+(){}|[\]\\]/g, "\\$&")).join("");
-    // A class stays inside its path segment, as in the Hosting per-segment
-    // matcher: a negated class also excludes "/", and a range spanning "/"
-    // is split around it. A POSIX class ("[:punct:]" can mean "/") makes the
-    // whole glob unusable, and an unusable glob is dropped: files it would
-    // have excluded are checked instead, which can only refuse more.
-    function cls(body) {
-      if (body.includes("[:")) throw new Error("unusable");
-      let neg = false;
-      if (body[0] === "!" || body[0] === "^") { neg = true; body = body.slice(1); }
-      const esc = (c) => (c === "\\" || c === "]" || c === "^" || c === "-") ? "\\" + c : c;
-      let out = "";
-      for (let i = 0; i < body.length; i++) {
-        const a = body[i];
-        if (body[i + 1] === "-" && i + 2 < body.length) {
-          const b = body[i + 2]; i += 2;
-          const lo = a.charCodeAt(0), hi = b.charCodeAt(0);
-          if (lo <= 47 && 47 <= hi) {
-            if (lo <= 46) out += esc(a) + "-" + esc(".");
-            if (hi >= 48) out += esc("0") + "-" + esc(b);
-          } else out += esc(a) + "-" + esc(b);
-        } else if (a !== "/") out += esc(a);
-      }
-      if (neg) return "[^/" + out + "]";
-      if (out === "") throw new Error("unusable");
-      return "[" + out + "]";
-    }
     // Hosting always skips these, whatever the target configures.
     const builtin = [".firebase/*", "**/firebase-debug.log", "**/firebase-debug.*.log"];
     const ere = (glob) => {
+      if (/[[\\]/.test(glob)) throw new Error("unusable");
       const parts = glob.split("/");
       let re = "";
       parts.forEach((p, i) => {
