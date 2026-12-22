@@ -1601,6 +1601,40 @@ else
   fail "wave audit: case-sensitive status match (rc=$RHC_RC): $RHC_OUT"
 fi
 
+# Wave audit of c5532076: a pinned rule also counts a same-named legacy
+# status. A green run from the pinned app and a newer failing status of the
+# same name (any casing) is not green; a green status alone never stands in
+# for the pinned app's missing run; a green run and a green status are green.
+printf '%s\n' "$(rhc_run_line lint completed success 1 15368)" "$(rhc_run_line "Pinned gate" completed success 3 999)" >"$RHC_DIR/runs.jsonl"
+printf '%s\n' '{"context":"pinned gate","state":"failure","id":7}' >"$RHC_DIR/statuses.jsonl"
+rhc_run "$(known_reqs "$REQ_PINNED")"
+if [ "$RHC_RC" -eq 1 ] && grep -Fq 'WAIT Pinned gate (required by the branch rules, app 999) (failed)' <<<"$RHC_OUT"; then
+  pass "wave audit: a failing same-named status holds a pinned rule its app's run satisfies"
+else
+  fail "wave audit: pinned rule ignored a failing status (rc=$RHC_RC): $RHC_OUT"
+fi
+printf '%s\n' '{"context":"Pinned gate","state":"pending","id":7}' >"$RHC_DIR/statuses.jsonl"
+rhc_run "$(known_reqs "$REQ_PINNED")"
+if [ "$RHC_RC" -eq 1 ] && grep -Fq 'WAIT Pinned gate (required by the branch rules, app 999) (pending)' <<<"$RHC_OUT"; then
+  pass "wave audit: a pending same-named status holds a pinned rule"
+else
+  fail "wave audit: pinned rule ignored a pending status (rc=$RHC_RC): $RHC_OUT"
+fi
+printf '%s\n' '{"context":"Pinned gate","state":"success","id":7}' >"$RHC_DIR/statuses.jsonl"
+rhc_run "$(known_reqs "$REQ_PINNED")"
+if [ "$RHC_RC" -eq 0 ] && grep -Fq 'OK   Pinned gate (required by the branch rules, app 999)' <<<"$RHC_OUT"; then
+  pass "wave audit: a pinned rule with a green app run and a green status is green"
+else
+  fail "wave audit: pinned rule, both surfaces green (rc=$RHC_RC): $RHC_OUT"
+fi
+printf '%s\n' "$(rhc_run_line lint completed success 1 15368)" >"$RHC_DIR/runs.jsonl"
+rhc_run "$(known_reqs "$REQ_PINNED")"
+if [ "$RHC_RC" -eq 1 ] && grep -Fq 'WAIT Pinned gate (required by the branch rules, app 999) (absent)' <<<"$RHC_OUT"; then
+  pass "wave audit: a green status alone does not satisfy a pinned rule"
+else
+  fail "wave audit: a status satisfied a pinned rule (rc=$RHC_RC): $RHC_OUT"
+fi
+
 # ---------------------------------------------------------------------------
 # #2722 (2): the whole merge step, run as Actions runs it, against a sandbox
 # holding the base checkout's pieces: the real libs, the real
