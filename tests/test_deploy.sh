@@ -777,6 +777,13 @@ echo k >"$B36/public/service-account.json"
 run_guard3 case36 "$B36/tools"
 expect_g2 refused case36 "subdir: started from a subdirectory, the guard still checks the root public/" 'public/service-account.json'
 
+# Case 37 (CodeRabbit on #3058): relative git location variables are
+# resolved against the caller's directory before the cd to the root, so a
+# run from tools/ with GIT_DIR=../.git still reads the right repository and
+# still refuses the ignored credential.
+run_guard3 case37 "$B36/tools" GIT_DIR=../.git GIT_WORK_TREE=..
+expect_g2 refused case37 "relative-git-env: GIT_DIR/GIT_WORK_TREE relative to a subdirectory still reach the repository" 'public/service-account.json'
+
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------

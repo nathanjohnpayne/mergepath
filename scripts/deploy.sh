@@ -70,6 +70,14 @@ done
 # the Hosting guard reads ./firebase.json; started from a subdirectory, the
 # guard would read nothing and skip the check while Firebase still deployed
 # the root config (wave audit of c5532076).
+# Relative git location variables are relative to the caller's directory;
+# make them absolute first, so they still name the same paths after the cd.
+for git_var in GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR; do
+  git_val="${!git_var:-}"
+  if [[ -n "$git_val" && "$git_val" != /* ]]; then
+    export "$git_var=$PWD/$git_val"
+  fi
+done
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
   echo "Refusing to deploy: not inside a git repository." >&2
   exit 1
@@ -316,7 +324,9 @@ undeployable_files() {
     while IFS= read -r -d '' link; do
       if [[ -d "$link" ]]; then
         printf '%s (directory symlink)\n' "${link#./}"
-      elif ! target="$(realpath "$link" 2>/dev/null)" || [[ "$target" != "$dir_real"/* ]]; then
+      # GNU realpath accepts a missing final component, so a dangling link
+      # would otherwise resolve inside the directory; -e follows the link.
+      elif [[ ! -e "$link" ]] || ! target="$(realpath "$link" 2>/dev/null)" || [[ "$target" != "$dir_real"/* ]]; then
         printf '%s (symlink to a file outside %s)\n' "${link#./}" "$dir"
       fi
     done <"$list"
