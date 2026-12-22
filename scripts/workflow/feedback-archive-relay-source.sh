@@ -7,7 +7,9 @@
 # Output on rc 0: one compact JSON binding whose publish_head_sha came from the
 # current pull-request API object.
 #
-# rc 3: an API read or response shape was indeterminate (the caller may retry).
+# rc 3: an API read or response shape was indeterminate (the caller may retry),
+#       or the candidate's head repository was deleted, so a non-comment run's
+#       ownership cannot be established (callers must fail closed, not skip).
 # rc 4: the run is not positively bound to the candidate (the caller must stay
 #       inert with respect to that candidate).
 
@@ -156,7 +158,12 @@ PR_HEAD_REPO_ID=$(printf '%s' "$PR_JSON" | jq -r '.head.repo.id // empty')
 PR_HEAD_REPO=$(printf '%s' "$PR_JSON" | jq -r '.head.repo.full_name // empty')
 PR_HEAD_BRANCH=$(printf '%s' "$PR_JSON" | jq -r '.head.ref // empty')
 PR_ACTOR=$(printf '%s' "$PR_JSON" | jq -r '.user.login // empty')
-IS_FORK=$(printf '%s' "$PR_JSON" | jq -r '.head.repo.fork // false')
+# A deleted head repository (head.repo null) leaves no fork flag to read, and
+# ownership of the branch can no longer be proven. It is treated as a fork, so
+# requires_relay stays true and its handoffs keep holding the PR, never as a
+# same-repository PR whose runs need no relay (wave audit of c5532076).
+IS_FORK=$(printf '%s' "$PR_JSON" | jq -r 'if .head.repo == null then true else .head.repo.fork end')
+HEAD_REPO_DELETED=$(printf '%s' "$PR_JSON" | jq -r '.head.repo == null')
 
 [ "$BOUND_NUMBER" = "$PR_NUMBER" ] || reject "candidate response number mismatch"
 case "$BASE_REPO_ID" in ''|*[!0-9]*) reject "candidate base repository id is missing" ;; esac
@@ -183,13 +190,22 @@ else
   case "$SOURCE_HEAD" in ''|*[!0-9a-f]*) reject "missing source head SHA" ;; esac
   [ "${#SOURCE_HEAD}" -eq 40 ] || reject "source head is not a full SHA"
 
+  # The branch is still on the PR (head.ref) when its repository is gone, so
+  # a run from another branch is unbound (rc 4) whatever happened to the
+  # head repository, and cannot hold an unrelated PR (CodeRabbit on #3059).
+  [ "$PR_HEAD_BRANCH" = "$SOURCE_BRANCH" ] \
+    || reject "candidate branch differs from the source run"
+  # With the head repository deleted, a run from it can no longer be told
+  # apart from an unrelated lookalike. That is indeterminate (rc 3), not
+  # unbound (rc 4): an unbound run is dropped from the relay inventory, which
+  # would let a pending deleted-fork handoff vanish. Callers fail closed on 3.
+  [ "$HEAD_REPO_DELETED" != true ] \
+    || die_infra "candidate head repository was deleted; the source run's ownership cannot be established"
   [ "$PR_HEAD_REPO_ID" = "$SOURCE_REPO_ID" ] \
     || reject "candidate head repository id differs from the source run"
   [ "$(printf '%s' "$PR_HEAD_REPO" | tr '[:upper:]' '[:lower:]')" = \
     "$(printf '%s' "$SOURCE_REPO" | tr '[:upper:]' '[:lower:]')" ] \
     || reject "candidate head repository differs from the source run"
-  [ "$PR_HEAD_BRANCH" = "$SOURCE_BRANCH" ] \
-    || reject "candidate branch differs from the source run"
   if [ -z "$PR_CREATED" ] \
     || { [ "$PR_CREATED" != "$RUN_CREATED" ] && [ ! "$PR_CREATED" \< "$RUN_CREATED" ]; }; then
     reject "candidate was created after the source run"
