@@ -190,6 +190,11 @@ else
   case "$SOURCE_HEAD" in ''|*[!0-9a-f]*) reject "missing source head SHA" ;; esac
   [ "${#SOURCE_HEAD}" -eq 40 ] || reject "source head is not a full SHA"
 
+  # The branch is still on the PR (head.ref) when its repository is gone, so
+  # a run from another branch is unbound (rc 4) whatever happened to the
+  # head repository, and cannot hold an unrelated PR (CodeRabbit on #3059).
+  [ "$PR_HEAD_BRANCH" = "$SOURCE_BRANCH" ] \
+    || reject "candidate branch differs from the source run"
   # With the head repository deleted, a run from it can no longer be told
   # apart from an unrelated lookalike. That is indeterminate (rc 3), not
   # unbound (rc 4): an unbound run is dropped from the relay inventory, which
@@ -201,8 +206,6 @@ else
   [ "$(printf '%s' "$PR_HEAD_REPO" | tr '[:upper:]' '[:lower:]')" = \
     "$(printf '%s' "$SOURCE_REPO" | tr '[:upper:]' '[:lower:]')" ] \
     || reject "candidate head repository differs from the source run"
-  [ "$PR_HEAD_BRANCH" = "$SOURCE_BRANCH" ] \
-    || reject "candidate branch differs from the source run"
   if [ -z "$PR_CREATED" ] \
     || { [ "$PR_CREATED" != "$RUN_CREATED" ] && [ ! "$PR_CREATED" \< "$RUN_CREATED" ]; }; then
     reject "candidate was created after the source run"

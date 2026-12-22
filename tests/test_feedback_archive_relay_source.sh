@@ -211,6 +211,9 @@ assert_eq "$RC" 3 "a deleted head repository makes a pull_request run indetermin
 grep -q 'head repository was deleted' "$TMP/stderr" \
   && pass "the deleted-head diagnostic names the cause" \
   || fail "the deleted-head diagnostic names the cause ($(cat "$TMP/stderr"))"
+write_run pull_request "$SRC" 201 fork/alice other-branch '[]' '.github/workflows/codex-p1-gate.yml'
+run_case 41
+assert_eq "$RC" 4 "a run from another branch stays unbound for a deleted-head PR, so it cannot hold it"
 write_run issue_comment "$(sha 13)" "$BASE_ID" "$BASE_REPO" main '[]' '.github/workflows/codex-p1-gate.yml'
 run_case 41
 assert_eq "$RC" 0 "an issue_comment run still binds a PR whose head repository was deleted"
