@@ -65,6 +65,21 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Every guard and the deploy run from the repository root. The Firebase CLI
+# finds firebase.json by searching upward from its working directory, while
+# the Hosting guard reads ./firebase.json; started from a subdirectory, the
+# guard would read nothing and skip the check while Firebase still deployed
+# the root config (wave audit of c5532076).
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  echo "Refusing to deploy: not inside a git repository." >&2
+  exit 1
+}
+cd "$REPO_ROOT" || { echo "Refusing to deploy: cannot enter $REPO_ROOT." >&2; exit 1; }
+if ! command -v realpath >/dev/null 2>&1; then
+  echo "Refusing to deploy: realpath is required to check Hosting symlinks." >&2
+  exit 1
+fi
+
 # Guard 1: must be on main
 CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 if [[ "$CURRENT_BRANCH" != "main" ]]; then
@@ -290,12 +305,20 @@ undeployable_files() {
     ignore=()
     while IFS= read -r re; do [[ -n "$re" ]] && ignore+=("$re"); done <<<"${ignores[$i]}"
     # Hosting follows symlinks when it lists files, and git does not, so a
-    # directory symlink would hide what it points to from both scans. Each
-    # one is reported (CodeRabbit and Codex on #3046; #3050).
-    local link
+    # symlink can publish content neither scan sees. A directory symlink is
+    # reported (CodeRabbit and Codex on #3046; #3050). So is a file symlink
+    # whose target does not resolve inside this public directory, or does not
+    # resolve at all: Hosting would upload the target's content, which may be
+    # an ignored credential elsewhere in the tree (wave audit of c5532076).
+    local link dir_real target
+    dir_real="$(realpath "$dir")" || { rm -f "$list"; echo "Refusing to deploy: could not resolve $dir." >&2; exit 1; }
     find "$dir" -type l -print0 >"$list" || { rm -f "$list"; echo "Refusing to deploy: could not list symlinks under $dir." >&2; exit 1; }
     while IFS= read -r -d '' link; do
-      if [[ -d "$link" ]]; then printf '%s (directory symlink)\n' "${link#./}"; fi
+      if [[ -d "$link" ]]; then
+        printf '%s (directory symlink)\n' "${link#./}"
+      elif ! target="$(realpath "$link" 2>/dev/null)" || [[ "$target" != "$dir_real"/* ]]; then
+        printf '%s (symlink to a file outside %s)\n' "${link#./}" "$dir"
+      fi
     done <"$list"
     # A failed read must not downgrade a source directory to build output.
     tracked="$(git ls-files -- "$dir")" || { rm -f "$list"; exit 1; }
@@ -335,7 +358,7 @@ refuse_undeployable() {
     return 0
   fi
   cat >&2 <<EOF
-Refusing to deploy: untracked or ignored files, or directory symlinks, sit in a Hosting public directory ($1).
+Refusing to deploy: untracked or ignored files, or symlinks, sit in a Hosting public directory ($1).
 
 Hosting uploads every file there, ignored or not, and follows symlinks:
 $found

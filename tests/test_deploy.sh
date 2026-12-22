@@ -491,7 +491,7 @@ init_hosting_repo "$B14"
 echo 'secret' >"$B14/public/service-account.json"
 run_guard3 case14 "$B14"
 expect_g2 refused case14 "ignored-public: an ignored service-account.json under public/ refuses" \
-  'or directory symlinks, sit in a Hosting public directory (before the build)' 'public/service-account.json'
+  'or symlinks, sit in a Hosting public directory (before the build)' 'public/service-account.json'
 
 # Case 15: build output under an ignored dist/ deploys; a key there refuses.
 B15="$WORKDIR/case15-build-output"
@@ -504,14 +504,14 @@ expect_g2 deployed case15 "build-output: ordinary ignored build output under dis
 echo 'key' >"$B15/dist/server.key"
 run_guard3 case15b "$B15"
 expect_g2 refused case15b "build-output-key: a credential-shaped file under dist/ refuses" \
-  'or directory symlinks, sit in a Hosting public directory' 'dist/server.key' '!dist/index.html'
+  'or symlinks, sit in a Hosting public directory' 'dist/server.key' '!dist/index.html'
 
 # Case 16: the build itself can place a file Hosting would upload.
 B16="$WORKDIR/case16-after-build"
 init_hosting_repo "$B16"
 G3_SKIP_BUILD="" run_guard3 case16 "$B16" BUILD_CMD='mkdir -p dist && echo k=v >dist/.env.production'
 expect_g2 refused case16 "after-build: a credential the build wrote into dist/ refuses before the deploy" \
-  'or directory symlinks, sit in a Hosting public directory (after the build)' 'dist/.env.production'
+  'or symlinks, sit in a Hosting public directory (after the build)' 'dist/.env.production'
 
 # Case 17: DEPLOY_ALLOW_DIRTY=1 is the break-glass for this check too.
 run_guard3 case17 "$B14" DEPLOY_ALLOW_DIRTY=1
@@ -743,6 +743,39 @@ git -C "$B34" add public/aa-assets .gitignore
 git -C "$B34" commit --quiet -m "dir symlink beside file symlink"
 run_guard3 case34b "$B34"
 expect_g2 refused case34b "file-and-dir-symlink: a directory symlink still refuses beside a file symlink" 'public/aa-assets (directory symlink)'
+
+# Case 35 (wave audit of c5532076): a tracked file symlink in public/ whose
+# target is outside it refuses, since Hosting uploads the target's content.
+B35="$WORKDIR/case35-file-symlink-out"
+init_hosting_repo "$B35"
+mkdir -p "$B35/private"
+echo k >"$B35/private/service-account.json"
+printf '%s\n' 'private/' >>"$B35/.gitignore"
+ln -s ../private/service-account.json "$B35/public/config.json"
+git -C "$B35" add public/config.json .gitignore
+git -C "$B35" commit --quiet -m "file symlink out of public"
+run_guard3 case35 "$B35"
+expect_g2 refused case35 "file-symlink-out: a file symlink to a credential outside public/ refuses" 'public/config.json (symlink to a file outside public)'
+ln -s missing.html "$B35/public/dangling.html"
+git -C "$B35" rm --quiet --cached public/config.json
+rm "$B35/public/config.json"
+git -C "$B35" add public/dangling.html
+git -C "$B35" commit --quiet -m "dangling symlink"
+run_guard3 case35b "$B35"
+expect_g2 refused case35b "dangling-symlink: a symlink that does not resolve refuses" 'public/dangling.html (symlink to a file outside public)'
+
+# Case 36 (wave audit of c5532076): run from a subdirectory, the guards still
+# read the root firebase.json (Firebase searches upward for it), so an
+# ignored credential under public/ still refuses.
+B36="$WORKDIR/case36-subdir"
+init_hosting_repo "$B36"
+mkdir -p "$B36/tools"
+echo k >"$B36/tools/README.md"
+git -C "$B36" add tools/README.md
+git -C "$B36" commit --quiet -m "subdir"
+echo k >"$B36/public/service-account.json"
+run_guard3 case36 "$B36/tools"
+expect_g2 refused case36 "subdir: started from a subdirectory, the guard still checks the root public/" 'public/service-account.json'
 
 # ---------------------------------------------------------------------------
 # Summary
