@@ -308,6 +308,65 @@ printf '[%s]\n' "$(prov_commit "$PROV_HEAD" 'dependabot[bot]' web-flow true)" >"
 printf '[%s,%s]\n' "$(prov_commit "$PROV_OLD" 'dependabot[bot]' web-flow true)" \
   "$(prov_commit "$PROV_HEAD" someone-with-push someone-with-push false)" >"$PROV_DIR/foreign.json"
 
+# Wave audit of c5532076: the approve job withdraws an armed auto-merge
+# request in its own step, with no `if:`, before provenance, the metadata
+# filter and every early exit, and reads it back as withdrawn.
+WD_DIR="$WORK/withdraw"
+mkdir -p "$WD_DIR/bin"
+approve_steps=$(awk '/^  approve:/{a=1} /^  merge:/{a=0} a && /^      - name: /{sub(/^      - name: /,""); print}' "$WORKFLOW")
+first_three=$(printf '%s\n' "$approve_steps" | sed -n '1,3p' | paste -sd'|' -)
+if [ "$first_three" = 'Require the exact default branch as base|Withdraw any auto-merge request armed by an earlier run|Verify Dependabot commit provenance' ] \
+   && ! awk '/- name: Withdraw any auto-merge request armed by an earlier run/{w=1; next} w && /^      - /{exit} w && /^        if:/{found=1} END{exit !found}' "$WORKFLOW"; then
+  pass "wave audit: the approve job withdraws armed auto-merge unconditionally, before provenance and every early exit"
+else
+  fail "wave audit: withdrawal step order/condition (steps: $first_three)"
+fi
+awk '
+  /- name: Withdraw any auto-merge request armed by an earlier run/ { in_step = 1; next }
+  in_step && /^[[:space:]]*run: \|[[:space:]]*$/ { in_run = 1; indent = -1; next }
+  in_run && /^[[:space:]]*env:[[:space:]]*$/ { exit }
+  in_run {
+    if (indent < 0 && $0 ~ /[^[:space:]]/) { match($0, /^[[:space:]]*/); indent = RLENGTH }
+    print (length($0) >= indent ? substr($0, indent + 1) : "")
+  }
+' "$WORKFLOW" >"$WD_DIR/step.sh"
+cat >"$WD_DIR/bin/gh" <<'SHIM'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$WD_LOG"
+case "$1 $2" in
+  "pr view")
+    [ "${WD_READ_FAILS:-false}" != true ] || exit 1
+    if [ -f "$WD_DIR/disarmed" ] && [ "${WD_STICKY:-false}" != true ]; then echo false; else echo "${WD_ARMED:-false}"; fi ;;
+  "pr merge")
+    [ "${WD_DISABLE_FAILS:-false}" != true ] || exit 1
+    touch "$WD_DIR/disarmed" ;;
+  *) exit 64 ;;
+esac
+SHIM
+chmod +x "$WD_DIR/bin/gh"
+run_wd() {  # env overrides; sets WD_RC
+  : >"$WD_DIR/log"; rm -f "$WD_DIR/disarmed"
+  set +e
+  ( PATH="$WD_DIR/bin:$PATH" WD_DIR="$WD_DIR" WD_LOG="$WD_DIR/log" PR_URL=https://example.test/owner/repo/pull/1 \
+      bash "$WD_DIR/step.sh" ) >/dev/null 2>&1
+  WD_RC=$?
+  set -e
+}
+WD_ARMED=true run_wd
+[ "$WD_RC" -eq 0 ] && grep -Fxq 'pr merge --disable-auto https://example.test/owner/repo/pull/1' "$WD_DIR/log" \
+  && [ "$(grep -c '^pr view' "$WD_DIR/log")" -eq 2 ] \
+  && pass "wave audit: an armed request is withdrawn and read back" \
+  || fail "wave audit: armed withdrawal (rc=$WD_RC): $(cat "$WD_DIR/log")"
+WD_ARMED=false run_wd
+[ "$WD_RC" -eq 0 ] && ! grep -q '^pr merge' "$WD_DIR/log" \
+  && pass "wave audit: nothing armed, nothing written" || fail "wave audit: unarmed (rc=$WD_RC): $(cat "$WD_DIR/log")"
+WD_READ_FAILS=true run_wd
+[ "$WD_RC" -ne 0 ] && pass "wave audit: an unreadable auto-merge state fails the job" || fail "wave audit: unreadable state passed"
+WD_ARMED=true WD_DISABLE_FAILS=true run_wd
+[ "$WD_RC" -ne 0 ] && pass "wave audit: a failed withdrawal fails the job" || fail "wave audit: failed withdrawal passed"
+WD_ARMED=true WD_STICKY=true run_wd
+[ "$WD_RC" -ne 0 ] && pass "wave audit: a request that still reads armed fails the job" || fail "wave audit: sticky request passed"
+
 # Extract the provenance step's `run: |` body, dedented by its own indent.
 awk '
   /- name: Verify Dependabot commit provenance/ { in_step = 1; next }
@@ -1703,7 +1762,9 @@ case "$1 ${2:-}" in
         echo x >>"$MS/label-reads"
         [ -z "${MS_LATE_LABELS:-}" ] || [ "$(wc -l <"$MS/label-reads")" -lt 2 ] || labels=$MS_LATE_LABELS
         # The label clears once the verifier has run MS_LABEL_CLEARS_AT_POLL times.
-        [ -z "${MS_LABEL_CLEARS_AT_POLL:-}" ] || [ "$(wc -l <"$MS/polls")" -lt "$MS_LABEL_CLEARS_AT_POLL" ] || labels="" ;;
+        [ -z "${MS_LABEL_CLEARS_AT_POLL:-}" ] || [ "$(wc -l <"$MS/polls")" -lt "$MS_LABEL_CLEARS_AT_POLL" ] || labels=""
+        # A label added once the verifier has run MS_LABEL_ADDED_AT_POLL times.
+        [ -z "${MS_LABEL_ADDED_AT_POLL:-}" ] || [ "$(wc -l <"$MS/polls")" -lt "$MS_LABEL_ADDED_AT_POLL" ] || labels=$MS_ADDED_LABEL ;;
     esac
     # A withdrawn request reads back as withdrawn (wave audit of 04d0c824).
     armed=${MS_ARMED:-false}
@@ -2032,6 +2093,25 @@ if [ "$MS_RC" -eq 0 ] && grep -Fq -- "--squash --auto --match-head-commit $MS_HE
   pass "#2722: labels outside scripts/lib/blocking-labels.sh do not refuse"
 else
   fail "#2722: a non-blocking label refused (rc=$MS_RC): $MS_OUT"
+fi
+
+# Wave audit of c5532076: a blocking label added while the final verifier
+# pass runs (after the pre-verify label read, before the merge write) is read
+# after that pass and refuses; human-hold stops quietly. The clean run above
+# measures how many verifier polls precede the write.
+MS_LABELS= run_merge_step
+clean_polls=$(wc -l <"$MS/polls" | tr -d ' ')
+MS_LABEL_ADDED_AT_POLL=$clean_polls MS_ADDED_LABEL=policy-violation run_merge_step
+if [ "$MS_RC" -ne 0 ] && ! squash_issued && grep -Fq 'policy-violation' "$MS/comment-writes" 2>/dev/null; then
+  pass "wave audit: a blocking label added during the final verifier pass refuses the merge write"
+else
+  fail "wave audit: label added during the final verify (polls=$clean_polls rc=$MS_RC) merge.log=$(cat "$MS/merge.log"): $MS_OUT"
+fi
+MS_LABEL_ADDED_AT_POLL=$clean_polls MS_ADDED_LABEL=human-hold run_merge_step
+if [ "$MS_RC" -eq 0 ] && ! squash_issued && grep -Fq 'PR carries human-hold' <<<"$MS_OUT"; then
+  pass "wave audit: a human-hold added during the final verifier pass stops before the merge write"
+else
+  fail "wave audit: human-hold added during the final verify (rc=$MS_RC) merge.log=$(cat "$MS/merge.log"): $MS_OUT"
 fi
 
 # ---------------------------------------------------------------------------
