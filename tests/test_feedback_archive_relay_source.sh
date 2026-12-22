@@ -197,6 +197,26 @@ assert_eq "$(printf '%s' "$OUTPUT" | jq -r .publish_head_sha)" "$PUBLISH" "revie
 assert_eq "$(printf '%s' "$OUTPUT" | jq -r .source_head_sha)" "$SRC" "review relay retains historical source head separately"
 assert_empty_writes "binding helper never mutates while resolving a review source"
 
+# Wave audit of c5532076: a PR whose head repository was deleted has
+# head.repo null, so neither its fork flag nor its branch owner can be read.
+# A non-comment run must be indeterminate (rc 3, which callers treat as a scan
+# error and hold on), never unbound (rc 4, which drops it from the relay
+# inventory). A comment run still binds, and requires a relay.
+jq '.head.repo = null' "$PR_41" >"$TMP/pr-41-deleted.json"
+PR_41_SAVED=$PR_41
+PR_41="$TMP/pr-41-deleted.json"; export PR_41
+write_run pull_request "$SRC" 201 fork/alice relay-branch '[]' '.github/workflows/codex-p1-gate.yml'
+run_case 41
+assert_eq "$RC" 3 "a deleted head repository makes a pull_request run indeterminate, not unbound"
+grep -q 'head repository was deleted' "$TMP/stderr" \
+  && pass "the deleted-head diagnostic names the cause" \
+  || fail "the deleted-head diagnostic names the cause ($(cat "$TMP/stderr"))"
+write_run issue_comment "$(sha 13)" "$BASE_ID" "$BASE_REPO" main '[]' '.github/workflows/codex-p1-gate.yml'
+run_case 41
+assert_eq "$RC" 0 "an issue_comment run still binds a PR whose head repository was deleted"
+assert_eq "$(printf '%s' "$OUTPUT" | jq -r .requires_relay)" true "a deleted head repository counts as a fork, so the relay stays required"
+PR_41=$PR_41_SAVED; export PR_41
+
 # The same empty-association shape is documented for review-comment events.
 write_run pull_request_review_comment "$SRC" 201 fork/alice relay-branch '[]' '.github/workflows/codex-p1-gate.yml'
 run_case 41
