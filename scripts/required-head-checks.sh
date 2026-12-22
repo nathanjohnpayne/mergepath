@@ -180,19 +180,20 @@ EOF
 # Each rule is one requirement GitHub evaluates on its own (see the contract
 # in scripts/lib/branch-requirements.sh): a rule pinned to an app counts only
 # that app's check runs; a rule any producer satisfies counts every check run
-# of the name AND the legacy commit statuses of the name, because GitHub
-# accepts either surface and, when a head carries both, holds the merge until
-# both are green (#1193). A rule with no result on either surface is absent.
+# of the name. Both kinds also count the legacy commit statuses of the name:
+# GitHub holds the merge until both surfaces are green when a head carries
+# both (#1193), and a status names no producer this script could match to the
+# pinned app, so a same-named status that is not green holds a pinned rule
+# too rather than being ignored (wave audit of c5532076). A green status
+# never satisfies a pinned rule on its own: the pinned app's check run must
+# be green. A rule with no result on either surface is absent.
 # Check runs reduce exactly as the configured names above do, so success,
 # neutral and skipped count as green, and an in-flight run is pending.
 if [ -n "$requirement_lines" ]; then
-  statuses_json='[]'
-  if printf '%s\n' "$requirement_lines" | jq -e -s 'any(.[]; .app_id == null)' >/dev/null; then
-    statuses=$(gh api "repos/$REPO/commits/$SHA/statuses?per_page=100" --paginate \
-      --jq '.[] | {context, state, id}' 2>/dev/null) \
-      || infra "could not read commit statuses for $SHA"
-    statuses_json=$(printf '%s\n' "$statuses" | jq -s '.') || infra "could not parse commit statuses for $SHA"
-  fi
+  statuses=$(gh api "repos/$REPO/commits/$SHA/statuses?per_page=100" --paginate \
+    --jq '.[] | {context, state, id}' 2>/dev/null) \
+    || infra "could not read commit statuses for $SHA"
+  statuses_json=$(printf '%s\n' "$statuses" | jq -s '.') || infra "could not parse commit statuses for $SHA"
   while IFS= read -r requirement; do
     [ -n "$requirement" ] || continue
     ctx=$(jq -r '.context' <<<"$requirement")
@@ -211,17 +212,19 @@ if [ -n "$requirement_lines" ]; then
       || infra "could not filter check runs named '$ctx'"
     check_state=$(head_check_runs_reduce "$ctx" <(printf '%s\n' "$runs_json") <(printf '%s\n' "$suite_json") | jq -r '.state') \
       || infra "could not reduce check runs named '$ctx'"
-    status_state=absent
     # Commit status contexts are case-insensitive on GitHub: a newer `ci`
     # status replaces an older `CI` one, so the latest is chosen across every
     # casing of the required name (wave audit of 04d0c824).
-    if [ -z "$app" ]; then
-      status_state=$(jq -r --arg n "$ctx" '
+    status_state=$(jq -r --arg n "$ctx" '
         [.[] | select((.context | ascii_downcase) == ($n | ascii_downcase))]
         | if length == 0 then "absent"
           else (max_by(.id) | .state
                 | if . == "success" then "green" elif . == "pending" then "pending" else "failed" end)
           end' <<<"$statuses_json") || infra "could not reduce commit statuses named '$ctx'"
+    # A pinned rule is satisfied only by the pinned app's check run, so a
+    # green status cannot stand in for a missing one.
+    if [ -n "$app" ] && [ "$check_state" = absent ] && [ "$status_state" = green ]; then
+      status_state=absent
     fi
     if [ "$check_state" = absent ] && [ "$status_state" = absent ]; then
       verdict=absent

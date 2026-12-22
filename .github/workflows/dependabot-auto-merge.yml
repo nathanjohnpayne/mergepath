@@ -150,6 +150,42 @@ jobs:
       # an earlier run armed on a then-clean head, because GitHub keeps that
       # request across pushes by write collaborators. An unreadable verdict
       # (rc 3) or a missing helper fails the job: nothing is approved.
+      # An auto-merge request armed by an earlier run survives pushes by write
+      # collaborators, and GitHub completes it as soon as its own
+      # requirements pass. Every early exit below (untrusted provenance, an
+      # ineligible update type that skips the approve step, human-hold, the
+      # major dev-group hold) would otherwise leave that earlier
+      # authorization armed past the current policy decision. So it is
+      # withdrawn, and read back as withdrawn, here, before any of them; the
+      # merge job re-arms only after its own verification of this head (wave
+      # audit of c5532076).
+      - name: Withdraw any auto-merge request armed by an earlier run
+        run: |
+          set -euo pipefail
+          read_armed() {
+            gh pr view "$PR_URL" --json autoMergeRequest --jq 'if .autoMergeRequest == null then "false" else "true" end'
+          }
+          if ! armed=$(read_armed); then
+            echo "::error::Could not read whether $PR_URL has an armed auto-merge request; refusing to continue."
+            exit 1
+          fi
+          if [ "$armed" != true ]; then
+            echo "::notice::No auto-merge request is armed on $PR_URL."
+            exit 0
+          fi
+          if ! gh pr merge --disable-auto "$PR_URL"; then
+            echo "::error::Could not withdraw the auto-merge request armed on $PR_URL; refusing to continue."
+            exit 1
+          fi
+          if ! armed=$(read_armed) || [ "$armed" != false ]; then
+            echo "::error::The auto-merge request on $PR_URL does not read back as withdrawn; refusing to continue."
+            exit 1
+          fi
+          echo "::notice::Withdrew the auto-merge request armed by an earlier run; it is re-armed only after this run verifies the head."
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Verify Dependabot commit provenance
         id: provenance
         run: |
@@ -1170,13 +1206,19 @@ jobs:
           # every merge attempt, re-resolve the branch requirements and run one
           # verification pass and one label read on the pinned head; anything
           # but green refuses (wave audit of 04d0c824).
-          verify_required_checks_now() {
-            local sha=$1 rc=0 verify_out
+          # refuse_if_held_now <sha>: one live label read that refuses on
+          # human-hold or any blocking label, needs-external-review included.
+          refuse_if_held_now() {
+            local sha=$1
             refuse_if_label_held "$sha"
             if [ "$HELD_FOR_REVIEW" -ne 0 ]; then
               report_required_contexts_refusal "$sha" "This PR is approved on \`$sha\` but carries \`needs-external-review\` immediately before the merge, which keeps the required \`Label Gate\` check red by design." "" \
                 "Nothing re-arms auto-merge when the label clears: once it is removed, re-run [the workflow run](${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/${GITHUB_RUN_ID:-}), or merge the PR as the author identity."
             fi
+          }
+          verify_required_checks_now() {
+            local sha=$1 rc=0 verify_out
+            refuse_if_held_now "$sha"
             resolve_branch_requirements "$sha"
             verify_out=$(bash scripts/required-head-checks.sh --repo "$GITHUB_REPOSITORY" --verify --sha "$sha" \
               --branch-requirements "$BRANCH_REQUIREMENTS_FILE") || rc=$?
@@ -1185,6 +1227,13 @@ jobs:
               report_required_contexts_refusal "$sha" "Immediately before the merge, the required checks on \`$sha\` no longer all read successful (verifier exit $rc). Not successful at that check:" \
                 "$(printf '%s\n' "$verify_out" | sed -n 's/^required-head-checks: WAIT \(.*\) (\([a-z]*\))$/- \1: \2/p')"
             fi
+            # The resolution and the paginated verification above take many
+            # reads, and Label Gate's last success does not cover a label
+            # added during them. Read the labels again now, after the
+            # verifier, so the merge write that follows is never more than
+            # the exact-head approval read away from a label check (wave
+            # audit of c5532076).
+            refuse_if_held_now "$sha"
             echo "::notice::Re-verified the branch requirements, the required checks and the blocking labels on $sha immediately before the merge."
           }
 
