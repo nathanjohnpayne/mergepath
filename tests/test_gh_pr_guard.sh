@@ -2070,6 +2070,76 @@ HOOK="$original_hook"
 }
 case_pool_add pr_guard_case_30
 
+# #1261: a BLOCKED refusal carries the read-only suite diagnosis, which names
+# a required context GitHub cannot count because its runs sit in a superseded
+# check suite. The refusal stands whatever the helper prints or returns. The
+# hook runs from a tree whose helper is a stub that records its arguments.
+pr_guard_case_31() {
+local tree="$WORKDIR/suite-diag-tree" log="$WORKDIR/suite-diag.args" entry original_hook="$HOOK"
+local merge='scripts/gh-as-author.sh -- gh pr merge 123 --squash' out rc
+mkdir -p "$tree/scripts/hooks"
+for entry in "$ROOT/scripts"/*; do
+  case "${entry##*/}" in hooks|required-check-suite-eligibility.sh) continue ;; esac
+  ln -s "$entry" "$tree/scripts/${entry##*/}"
+done
+ln -s "$ROOT/.github" "$tree/.github"
+cp "$ROOT/scripts/hooks/gh-pr-guard.sh" "$tree/scripts/hooks/gh-pr-guard.sh"
+cat >"$tree/scripts/required-check-suite-eligibility.sh" <<'DIAG'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$SUITE_DIAG_LOG"
+printf '%s\n' "${SUITE_DIAG_OUT:-  IGNORED   Codex P1 unresolved threads: all 1 of its current run(s) sit in superseded check suite(s)
+verdict: 1 required context(s) not satisfied.}"
+exit "${SUITE_DIAG_RC:-1}"
+DIAG
+chmod +x "$tree/scripts/required-check-suite-eligibility.sh"
+HOOK="$tree/scripts/hooks/gh-pr-guard.sh"
+export SUITE_DIAG_LOG="$log"
+# diag_run <label> <state> <diagnosis: yes (the IGNORED finding)|printed|no> [env assignments...]
+diag_run() {
+  local label=$1 state=$2 want=$3
+  shift 3
+  : >"$log"
+  set +e
+  out=$(env "$@" bash -c 'run_hook "$1" "$2" 2>&1' _ "$merge" "$state")
+  rc=$?
+  set -e
+  local bad=""
+  case "$state" in CLEAN) [ "$rc" = 0 ] || bad="rc=$rc" ;; *) [ "$rc" = 2 ] || bad="rc=$rc" ;; esac
+  if [ "$want" != no ]; then
+    printf '%s' "$out" | grep -qF "Diagnosis (#1261, read-only):" || bad="$bad no-diagnosis"
+    if [ "$want" = yes ]; then
+      printf '%s' "$out" | grep -qF "    IGNORED   Codex P1 unresolved threads" || bad="$bad no-indented-finding"
+    fi
+    printf '%s' "$out" | grep -qF "mergeStateStatus is BLOCKED" || bad="$bad no-refusal"
+    grep -qx "example/repo 123" "$log" || bad="$bad args=$(cat "$log")"
+  else
+    printf '%s' "$out" | grep -qF "Diagnosis (#1261" && bad="$bad unexpected-diagnosis"
+  fi
+  if [ -z "$bad" ]; then pass "$label"; else fail "$label:$bad; output: $out"; fi
+}
+export -f run_hook
+export HOOK STUB_DIR
+diag_run "BLOCKED refusal names the context GitHub cannot count (#1261)" BLOCKED yes
+diag_run "the refusal stands when the helper finds every context green (#1261)" BLOCKED printed \
+  SUITE_DIAG_RC=0 SUITE_DIAG_OUT="verdict: every required context counts as green."
+printf '%s' "$out" | grep -qF "verdict: every required context counts as green." \
+  && pass "a green diagnosis is still printed under the refusal (#1261)" \
+  || fail "green diagnosis not printed: $out"
+diag_run "a not-established helper adds nothing (#1261)" BLOCKED no \
+  SUITE_DIAG_RC=3 SUITE_DIAG_OUT="not established: could not read o/r#123"
+diag_run "MERGEPATH_GUARD_SUITE_DIAGNOSIS=0 skips the helper (#1261)" BLOCKED no MERGEPATH_GUARD_SUITE_DIAGNOSIS=0
+[ ! -s "$log" ] && pass "the opt-out never runs the helper (#1261)" || fail "opt-out ran the helper: $(cat "$log")"
+diag_run "DIRTY is not diagnosed (#1261)" DIRTY no
+[ ! -s "$log" ] && pass "DIRTY never runs the helper (#1261)" || fail "DIRTY ran the helper"
+diag_run "CLEAN merges without the helper (#1261)" CLEAN no
+[ ! -s "$log" ] && pass "CLEAN never runs the helper (#1261)" || fail "CLEAN ran the helper"
+diag_run "an unparseable PR URL is not diagnosed (#1261)" BLOCKED no STUB_PR_URL=https://example.invalid/pull/123
+rm -f "$tree/scripts/required-check-suite-eligibility.sh"
+diag_run "a missing helper leaves the plain refusal (#1261)" BLOCKED no
+HOOK="$original_hook"
+}
+case_pool_add pr_guard_case_31
+
 # #1609: static admission must reach the real writer's fresh trusted gate.
 # Fake immutable-code/API transports only; includes stale/current generations,
 # missing evidence, poisoned candidate/env, cancellation/holds and a mutant.
