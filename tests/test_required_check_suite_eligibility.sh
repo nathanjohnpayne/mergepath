@@ -109,13 +109,13 @@ expect() {  # <label> <rc> <needle...>
   shift 2
   [ "$RC" = "$rc" ] || bad="rc=$RC (want $rc)"
   for needle in "$@"; do
-    printf '%s' "$OUT" | grep -qF -- "$needle" || bad="$bad missing '$needle'"
+    grep -qF -- "$needle" <<<"$OUT" || bad="$bad missing '$needle'"
   done
   if [ -z "$bad" ]; then pass "$label"; else fail "$label: $bad; output:
 $OUT"; fi
 }
 refute() {  # <label> <needle>
-  if printf '%s' "$OUT" | grep -qF -- "$2"; then fail "$1: unexpected '$2'; output:
+  if grep -qF -- "$2" <<<"$OUT"; then fail "$1: unexpected '$2'; output:
 $OUT"; else pass "$1"; fi
 }
 
@@ -306,11 +306,28 @@ echo '[[{"context":"label gate","state":"success"}]]' >"$FX/statuses.json"
 helper
 expect "a commit status matches its required context regardless of case" 0 "PASS      Label Gate"
 
+# A pinned context: a status cannot be attributed to an app, so a non-green
+# same-name status keeps a green check run from reading PASS (CodeRabbit on
+# #3069); a green one, or a status of another name, changes nothing.
+shared_superseded pinned_status
+echo '[[{"context":"Label Gate","state":"failure"}]]' >"$FX/statuses.json"
+helper
+expect "a pinned context with a failing same-name status is UNKNOWN, not PASS" 1 \
+  "UNKNOWN   Label Gate: its counted run(s) are green, but a same-name commit status reads failure"
+grep -q "commits/$SHA/statuses" "$FX/calls.log" && pass "pinned-only contexts still read commit statuses" \
+  || fail "pinned-only contexts did not read commit statuses"
+echo '[[{"context":"Label Gate","state":"success"},{"context":"Other","state":"failure"}]]' >"$FX/statuses.json"
+helper
+expect "a green same-name status leaves a pinned context PASS" 1 "PASS      Label Gate"
+shared_superseded pinned_status_read_fail
+FX_FAIL="/statuses" helper
+expect "a failed status read is not established for pinned contexts too" 3 "not established: could not read the commit statuses"
+
 # The advice names the producers that can still clear an IGNORED context.
 shared_superseded advice
 helper
 expect "the IGNORED advice lists the counted producers" 1 \
-  "a job-native run in a current" "a commit status (unpinned contexts only)" "owner-authorized admin merge (#1261)"
+  "a job-native run in a current" "a commit status GitHub counts for the context" "owner-authorized admin merge (#1261)"
 
 shared_superseded no_head
 echo '{"head":{"sha":"abc"},"base":{"ref":"main"}}' >"$FX/pr.json"

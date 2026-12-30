@@ -2106,14 +2106,14 @@ diag_run() {
   local bad=""
   case "$state" in CLEAN) [ "$rc" = 0 ] || bad="rc=$rc" ;; *) [ "$rc" = 2 ] || bad="rc=$rc" ;; esac
   if [ "$want" != no ]; then
-    printf '%s' "$out" | grep -qF "Diagnosis (#1261, read-only):" || bad="$bad no-diagnosis"
+    grep -qF "Diagnosis (#1261, read-only):" <<<"$out" || bad="$bad no-diagnosis"
     if [ "$want" = yes ]; then
-      printf '%s' "$out" | grep -qF "    IGNORED   Codex P1 unresolved threads" || bad="$bad no-indented-finding"
+      grep -qF "    IGNORED   Codex P1 unresolved threads" <<<"$out" || bad="$bad no-indented-finding"
     fi
-    printf '%s' "$out" | grep -qF "mergeStateStatus is BLOCKED" || bad="$bad no-refusal"
+    grep -qF "mergeStateStatus is BLOCKED" <<<"$out" || bad="$bad no-refusal"
     grep -qx "example/repo 123" "$log" || bad="$bad args=$(cat "$log")"
   else
-    printf '%s' "$out" | grep -qF "Diagnosis (#1261" && bad="$bad unexpected-diagnosis"
+    grep -qF "Diagnosis (#1261" <<<"$out" && bad="$bad unexpected-diagnosis"
   fi
   if [ -z "$bad" ]; then pass "$label"; else fail "$label:$bad; output: $out"; fi
 }
@@ -2122,7 +2122,7 @@ export HOOK STUB_DIR
 diag_run "BLOCKED refusal names the context GitHub cannot count (#1261)" BLOCKED yes
 diag_run "the refusal stands when the helper finds every context green (#1261)" BLOCKED printed \
   SUITE_DIAG_RC=0 SUITE_DIAG_OUT="verdict: every required context counts as green."
-printf '%s' "$out" | grep -qF "verdict: every required context counts as green." \
+grep -qF "verdict: every required context counts as green." <<<"$out" \
   && pass "a green diagnosis is still printed under the refusal (#1261)" \
   || fail "green diagnosis not printed: $out"
 diag_run "a not-established helper adds nothing (#1261)" BLOCKED no \

@@ -137,13 +137,11 @@ while IFS= read -r entry; do
   fi
 done < <(jq -c '.[]' "$WORK/required.json")
 
-# A required context without a pinned app can also be met by a commit status.
-echo '[]' >"$WORK/statuses.json"
-if jq -e 'any(.[]; .app_id == null)' "$WORK/required.json" >/dev/null; then
-  if ! gh api --paginate --slurp -X GET "repos/$REPO/commits/$HEAD_SHA/statuses" \
-      -f per_page=100 >"$WORK/statuses.json" 2>/dev/null; then
-    not_established "could not read the commit statuses on $HEAD_SHA"
-  fi
+# A commit status can meet or block a required context too: any status for
+# an unpinned context, and one from the pinned app for a pinned context.
+if ! gh api --paginate --slurp -X GET "repos/$REPO/commits/$HEAD_SHA/statuses" \
+    -f per_page=100 >"$WORK/statuses.json" 2>/dev/null; then
+  not_established "could not read the commit statuses on $HEAD_SHA"
 fi
 
 # Every listing must have the documented shape before it is classified: a
@@ -201,10 +199,15 @@ def state: if .status == "completed" then (.conclusion // "unknown") else "pendi
                     by: $current_run["\($suite[$s].workflow)|\($suite[$s].event)"]}
           end ] as $classified
     | [ $classified[] | select(.class != "superseded") | state ] as $counted
-    | (if $entry.app_id == null
-       then [ $statuses | map(select((.context | ascii_downcase) == ($entry.context | ascii_downcase))) | first? // empty | .state
-              | if . == "pending" then "pending" else . end ]
-       else [] end) as $status_states
+    | ([ $statuses[] | select((.context | ascii_downcase) == ($entry.context | ascii_downcase)) ]
+       | first? // null) as $latest_status
+    | (if $entry.app_id == null and $latest_status != null
+       then [ $latest_status.state ] else [] end) as $status_states
+    # A status object does not name the app that posted it, so for a pinned
+    # context a non-green same-name status may or may not count: never PASS.
+    | (if $entry.app_id != null and $latest_status != null
+          and ($latest_status.state | green | not)
+       then $latest_status.state else null end) as $unattributed
     | ($counted + $status_states) as $all
     | [ $classified[] | select(.class == "superseded") ] as $ignored
     | {
@@ -212,8 +215,9 @@ def state: if .status == "completed" then (.conclusion // "unknown") else "pendi
         verdict: (if ($all | length) == 0 then
                     (if ($ignored | length) > 0 then "IGNORED" else "EXPECTED" end)
                   elif any($all[]; . == "pending") then "PENDING"
-                  elif all($all[]; green) then "PASS"
+                  elif all($all[]; green) then (if $unattributed then "UNKNOWN" else "PASS" end)
                   else "FAILING" end),
+        unattributed: $unattributed,
         counted: ($all | length),
         unmapped: ([ $classified[] | select(.class == "unmapped") ] | length),
         states: ($all | group_by(.) | map("\(.[0])×\(length)") | join(", ")),
@@ -239,6 +243,9 @@ def why:
 .[]
 | "  \(.verdict | . + (" " * (9 - length))) \(.context)"
   + (if .verdict == "IGNORED" then ": " + why
+     elif .verdict == "UNKNOWN" then
+       ": its counted run(s) are green, but a same-name commit status reads \(.unattributed) and its"
+       + " producing app cannot be read, so GitHub may count it against the pinned app"
      elif .verdict == "EXPECTED" then ": no run of this name on the head"
      elif .verdict == "PASS" then
        (if (.ignored | map(select(.state | . == "success" or . == "neutral" or . == "skipped" | not)) | length) > 0
@@ -255,7 +262,7 @@ if jq -e 'any(.[]; .verdict == "IGNORED")' "$WORK/verdicts.json" >/dev/null; the
   echo "  IGNORED: GitHub counts only the latest check suite of each workflow and event, and every Checks-API"
   echo "  run on this head lands in the same superseded suite, so republishing does not help."
   echo "  The context clears only when a producer GitHub counts reports green: a job-native run in a current"
-  echo "  suite, a commit status (unpinned contexts only), a new head commit whose shared suite stays current,"
+  echo "  suite, a commit status GitHub counts for the context, a new head commit whose shared suite stays current,"
   echo "  or an owner-authorized admin merge (#1261)."
 fi
 if [ "$unsatisfied" -eq 0 ]; then
