@@ -717,8 +717,12 @@ jobs:
             echo "::warning::$helper is not on the default branch; the native run stays failing while clearance is pending (#2247)."
             exit 0
           fi
-          "$helper" "$REPO" "$HEAD_SHA" "$CHECK_NAME" "$RUN_ID"
-          rc=$?
+          # The runner starts this step with `bash -e`, which `set -uo
+          # pipefail` does not turn off, so the status is captured with ||:
+          # a bare call would end the step on exit 3 or 4 before `refusal`
+          # is written, and skip the report step that names it.
+          rc=0
+          "$helper" "$REPO" "$HEAD_SHA" "$CHECK_NAME" "$RUN_ID" || rc=$?
           case "$rc" in
             0) echo "api_blocking=true" >> "$GITHUB_OUTPUT" ;;
             3) echo "refusal=superseded" >> "$GITHUB_OUTPUT"
@@ -770,7 +774,7 @@ jobs:
           lineage_refusal_note() {
             case "${LINEAGE_REFUSAL:-}" in
               superseded)
-                echo "::error title=Blocking check sits in a superseded suite (#3070)::The Checks-API run that blocks this head sits in a check suite GitHub no longer counts (a newer run of the same workflow and event exists on the head), so it cannot carry the block. This job-native run fails instead. This is not a review finding: the gate refuses to rely on a run GitHub ignores." ;;
+                echo "::error title=Blocking check sits in a superseded suite (#3070)::The Checks-API run that blocks this head sits in a check suite GitHub no longer counts (a newer run of the same workflow and event exists on the head, or the suite's run is for an event GitHub does not evaluate for pull requests; the lineage step's log names which), so it cannot carry the block. This job-native run fails instead. This is not a review finding: the gate refuses to rely on a run GitHub ignores." ;;
               unverifiable)
                 echo "::error title=Suite eligibility unverifiable (#3070)::Could not verify that GitHub still counts the check suite of the Checks-API run that blocks this head (a failed workflow-run read, a rate limit, a missing actions: read, or a suite with no listed workflow run). This job-native run fails instead. This is not a review finding." ;;
             esac

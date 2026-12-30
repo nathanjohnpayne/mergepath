@@ -5263,6 +5263,13 @@ t30_run() {  # <body> ; runs in $T30/wd with env from caller
   ( cd "$T30/wd" && GH_LOG="$T30/gh.log" PATH="$T30/bin:$PATH" \
       GITHUB_OUTPUT="$T30/out.txt" RUNNER_TEMP="$T30" bash -c "$1" 2>&1 )
 }
+# Like t30_run, but with the shell options the runner starts every `run:`
+# step with (`bash -eo pipefail`; #3070: a bare helper call that exits 3 or
+# 4 ends the step there, before it writes `refusal`).
+t30_run_e() {  # <body>
+  ( cd "$T30/wd" && GH_LOG="$T30/gh.log" PATH="$T30/bin:$PATH" \
+      GITHUB_OUTPUT="$T30/out.txt" RUNNER_TEMP="$T30" bash -e -o pipefail -c "$1" 2>&1 )
+}
 t30_reset() { : > "$T30/gh.log"; : > "$T30/out.txt"; }
 # Never fails: an unset output is an empty answer, and the suite runs errexit.
 t30_out() { { grep "^$1=" "$T30/out.txt" || true; } | tail -1 | cut -d= -f2-; }
@@ -5489,7 +5496,7 @@ t30_lin() {  # <helper-rc|absent> ; writes the api_blocking output to $T30/lin.r
   fi
   : > "$T30/helper-args"
   set +e
-  LOUT=$(REPO=o/r HEAD_SHA="$SHA30" RUN_ID=777 CHECK_NAME="Merge clearance gate" t30_run "$LIN_BODY")
+  LOUT=$(REPO=o/r HEAD_SHA="$SHA30" RUN_ID=777 CHECK_NAME="Merge clearance gate" t30_run_e "$LIN_BODY")
   LRC=$?
   set -e
   { [ "$LRC" = 0 ] || echo "step-failed"; t30_out api_blocking; } > "$T30/lin.res"
@@ -5503,6 +5510,8 @@ t30_lin absent; [ -z "$(cat "$T30/lin.res")" ] || bad="$bad helper-absent"
 printf '%s' "$LOUT" | grep -q '::warning::' || bad="$bad absent-warn"
 # #3070: a superseded or unverifiable suite leaves api_blocking unset and
 # names the refusal; a plain "not established" names none.
+# Each refusal also leaves the step itself succeeding under `bash -e`, so
+# the report step runs and can name it (lin.res holds "step-failed" if not).
 t30_lin 3; [ -z "$(cat "$T30/lin.res")" ] || bad="$bad helper-superseded"
 [ "$(t30_out refusal)" = superseded ] || bad="$bad refusal-superseded"
 printf '%s' "$LOUT" | grep -q '::warning::.*superseded check suite' || bad="$bad superseded-warn"
