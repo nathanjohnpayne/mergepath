@@ -3817,6 +3817,22 @@ case "$MERGE_STATE" in
       echo "  Resolve required checks / merge conflicts / change requests first." >&2
       echo "  Override: BREAK_GLASS_MERGE_STATE=1 (export or inline prefix; must be authorized by human in chat)." >&2
       echo "  See #170 / #171 for the regression this guard closes." >&2
+      # #1261: a BLOCKED head whose checks all list green is usually a
+      # required context GitHub cannot count, because its only runs sit in a
+      # superseded check suite. Name it. Diagnosis only: the refusal above
+      # stands whatever the helper prints or returns, and a missing helper,
+      # a failed read or MERGEPATH_GUARD_SUITE_DIAGNOSIS=0 prints nothing more.
+      suite_diag="$GUARD_REPO_ROOT/scripts/required-check-suite-eligibility.sh"
+      if [ "$MERGE_STATE" = BLOCKED ] && [ "${MERGEPATH_GUARD_SUITE_DIAGNOSIS:-1}" != 0 ] && [ -x "$suite_diag" ] \
+          && [[ "$PR_URL" =~ ^https://github\.com/([A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*)/pull/([1-9][0-9]*)$ ]]; then
+        suite_diag_out=$("$suite_diag" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" </dev/null 2>/dev/null) || true
+        case "$suite_diag_out" in
+          *"verdict: "*)
+            echo "  Diagnosis (#1261, read-only):" >&2
+            printf '%s\n' "$suite_diag_out" | sed 's/^/    /' >&2
+            ;;
+        esac
+      fi
       exit 2
     fi
     ;;

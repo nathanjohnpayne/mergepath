@@ -1023,6 +1023,20 @@ paths:
       - "scripts/lib/gh-api-array.sh"   # #1008, hard-sourced paginated list reads
       - "scripts/lib/dependabot-commit-provenance.sh"   # Dependabot arm requires Dependabot-only commits
       - "scripts/lib/p4b-review-provenance.sh"   # #2968, the delegated checker hard-sources it
+  - path: scripts/required-check-suite-eligibility.sh
+    # #1261: read-only. Applies GitHub's documented rule that required checks
+    # count only the latest check suite of each workflow (per event), and
+    # names a required context whose only runs sit in a superseded suite.
+    # gh-pr-guard.sh prints it under a BLOCKED merge refusal; nothing gates
+    # on it.
+    type: canonical
+    consumers: all
+  - path: tests/test_required_check_suite_eligibility.sh
+    # Hard-run by check_gh_as_author.
+    type: canonical
+    consumers: all
+    requires:
+      - "scripts/required-check-suite-eligibility.sh"
   - path: scripts/gate-api-lineage-blocking.sh
     # #2247: the event-driven Merge clearance gate job runs it from the
     # trusted checkout before concluding its job-native run non-failing while
@@ -1204,6 +1218,7 @@ paths:
       - "scripts/lib/graphql-ceiling.sh"    # recognizes the cloud proxy's GraphQL refusal; the self-approve read falls back to REST (#1057 A)
       - "scripts/lib/pr-body-contract.sh"   # sourced directly; missing = guard aborts
       - "scripts/lib/pr-body-contract.mjs"  # invoked by the lib; missing = helpers return empty
+      - "scripts/required-check-suite-eligibility.sh"  # #1261, BLOCKED-refusal diagnosis (absent: plain refusal)
   # The PR-body parsing contract, extracted so the guard and the author wrapper
   # read identity fields the same way. The .mjs does the parsing because the
   # markers must be recognised in RENDERED markdown terms — a marker inside an
@@ -3021,6 +3036,7 @@ paths:
       - "tests/test_check_doc_ownership.sh"      # check_doc_ownership
       - "tests/test_dependabot_coupled_groups.sh"   # check_dependabot_coupled_groups --self-test (#2162)
       - "tests/test_gh_pr_guard.sh"            # check_gh_as_author
+      - "tests/test_required_check_suite_eligibility.sh"  # check_gh_as_author (#1261)
       - "tests/test_pr_body_contract_parity.sh"  # check_gh_as_author (#1121) — invoked by the wrapper, so a path-scoped kit sync without it reds the consumer lint
       - "tests/test_gh_as_author.sh"           # check_gh_as_author
       - "tests/test_gh_as_reviewer.sh"         # check_gh_as_author

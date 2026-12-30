@@ -30,6 +30,9 @@ TESTS=(
   "tests/test_gh_rest_transport.sh"
   "tests/test_gh_wrapper_parallel.sh"
   "tests/test_gh_pr_guard.sh"
+  # The read-only diagnosis the guard prints under a BLOCKED merge refusal
+  # (#1261): GitHub's latest-suite-per-workflow rule for required checks.
+  "tests/test_required_check_suite_eligibility.sh"
   "tests/test_check_no_bare_gh_writes.sh"
   # Fail-closed helper guards at the identity-check / gh-as-author /
   # gh-as-reviewer call sites (#284), including that codex-review-request's
