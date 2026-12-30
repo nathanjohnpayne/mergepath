@@ -70,6 +70,7 @@ mkdir -p "$W/scripts/workflow" "$W/scripts/lib" "$W/.github" "$T/bin"
 cp "$GATE_SCRIPT" "$W/scripts/codex-p1-gate.sh"
 cp "$DRIVER" "$W/scripts/workflow/codex-p1-snapshot-retry.py"
 cp "$ROOT/scripts/gate-api-lineage-blocking.sh" "$W/scripts/"
+cp "$ROOT/scripts/lib/check-suite-currency.sh" "$W/scripts/lib/"  # #3070, sourced by the helper
 cp "$ROOT/scripts/workflow/installation-budget.sh" "$W/scripts/workflow/"
 for lib in feedback-policy-helpers.sh gh-api-array.sh gh-api-scalar.sh; do
   cp "$ROOT/scripts/lib/$lib" "$W/scripts/lib/"
@@ -245,6 +246,23 @@ if m and method == "GET":
                        "check_suite": {"id": int(os.environ.get("NATIVE_SUITE", "100"))},
                        "details_url": f"https://github.com/{repo}/actions/runs/{os.environ['RUN_ID']}/job/9"})
     out({"check_runs": listed + api}, jq)
+m = re.fullmatch(r"/actions/runs", path)
+if m and method == "GET":
+    # #3070: the lineage helper maps the shared Checks-API suite (2) to its
+    # workflow run. SHARED_SUPERSEDED=1 adds a newer run of that workflow
+    # and event, so GitHub would ignore the suite; WRUNS_FAIL=1 is a read
+    # the token cannot make (no actions: read).
+    if os.environ.get("WRUNS_FAIL") == "1":
+        sys.stderr.write("HTTP 403: Resource not accessible by integration\n"); sys.exit(1)
+    wr = [{"id": 500, "workflow_id": 50, "check_suite_id": 2, "event": "pull_request",
+           "name": "Auto-clear blocking labels"},
+          {"id": int(os.environ.get("RUN_ID", "1")), "workflow_id": 60,
+           "check_suite_id": int(os.environ.get("NATIVE_SUITE", "100")),
+           "event": "pull_request", "name": "gate"}]
+    if os.environ.get("SHARED_SUPERSEDED") == "1":
+        wr.append({"id": 501, "workflow_id": 50, "check_suite_id": 3, "event": "pull_request",
+                   "name": "Auto-clear blocking labels"})
+    out({"total_count": len(wr), "workflow_runs": wr}, jq)
 log("UNEXPECTED " + endpoint)
 sys.stderr.write(f"unexpected gh call: {method} {endpoint}\n"); sys.exit(3)
 PY
@@ -427,6 +445,23 @@ check "the published (final) attempt decides: pending after a drifted blocking a
 fresh; answer 1 "$P1_P2"; printf 'pending\n' >"$T/state/codex-p1-verdict"
 event && rc=0 || rc=$?
 check "a stale verdict file left in RUNNER_TEMP is removed before the driver runs" '[ "$rc" = 1 ] && ! grep -q "is PENDING" "$T/out"'
+
+echo "── #3070: the shared Checks-API suite must still count ──"
+# The same pending verdict as (a), but GitHub no longer counts the suite the
+# red Checks-API lease sits in: a newer run of that suite's workflow and
+# event exists on the head. Before #3070 the helper never looked, the native
+# run concluded non-failing, and it alone satisfied the required context.
+fresh; answer 1 "$P2"
+event SHARED_SUPERSEDED=1 && rc=0 || rc=$?
+check "#3070 a pending verdict whose red lease sits in a superseded suite fails the native run" \
+  '[ "$rc" != 0 ] && ! grep -q "is PENDING" "$T/out"'
+check "#3070 the log names the superseded suite" 'grep -q "blocking check sits in a superseded suite" "$T/out"'
+check "#3070 the lease itself still closed red" '[ "$(newest)" = "completed|failure" ]'
+# The workflow runs cannot be read (a token without actions: read).
+fresh; answer 1 "$P2"
+event WRUNS_FAIL=1 && rc=0 || rc=$?
+check "#3070 an unverifiable suite fails the native run" '[ "$rc" != 0 ] && ! grep -q "is PENDING" "$T/out"'
+check "#3070 the log says suite eligibility is unverifiable" 'grep -q "suite eligibility unverifiable" "$T/out"'
 
 echo
 echo "test_codex_p1_pending.sh: $PASS passed, $FAIL failed"

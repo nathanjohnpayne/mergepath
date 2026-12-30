@@ -86,6 +86,7 @@
       "scripts/lib/credential-class.sh",
       "scripts/workflow/installation-budget.sh",
       "scripts/gate-api-lineage-blocking.sh",
+      "scripts/lib/check-suite-currency.sh",
       "scripts/merge-clearance-gate.sh",
       "scripts/codex-review-check.sh",
       "scripts/lib/reviewers-helpers.sh"
@@ -256,6 +257,7 @@
       "scripts/codex-review-check.sh",
       "scripts/review-feedback-accounting.sh",
       "scripts/gate-api-lineage-blocking.sh",
+      "scripts/lib/check-suite-currency.sh",
       "scripts/lib/gh-api-array.sh"
     ],
     "check_codex_scripts": [
@@ -410,6 +412,7 @@
       "tests/test_gh_pr_guard.sh",
       "tests/test_required_check_suite_eligibility.sh",
       "scripts/required-check-suite-eligibility.sh",
+      "scripts/lib/check-suite-currency.sh",
       "tests/test_gh_rest_transport.sh",
       "tests/test_gh_wrapper_parallel.sh",
       "tests/test_identity_check_fail_closed.sh",
@@ -462,6 +465,7 @@
       "scripts/lib/dependabot-commit-provenance.sh",
       "scripts/merge-clearance-gate.sh",
       "scripts/gate-api-lineage-blocking.sh",
+      "scripts/lib/check-suite-currency.sh",
       "tests/test_merge_clearance_gate.sh",
       "tests/test_465_fail_closed.sh",
       "scripts/workflow/installation-budget.sh",
@@ -571,6 +575,7 @@
       "scripts/coderabbit-wait.sh",
       "scripts/codex-record-feedback.sh",
       "scripts/gate-api-lineage-blocking.sh",
+      "scripts/lib/check-suite-currency.sh",
       "scripts/gh-as-author.sh",
       "scripts/merge-clearance-gate.sh",
       "scripts/op-preflight.sh",
@@ -695,6 +700,7 @@
       ".github/workflows/coderabbit-severity-gate.yml",
       ".github/workflows/merge-clearance-gate.yml",
       "scripts/gate-api-lineage-blocking.sh",
+      "scripts/lib/check-suite-currency.sh",
       "scripts/workflow/codex-p1-snapshot-retry.py",
       "scripts/workflow/codex-p1-relay-pending.sh",
       "scripts/codex-p1-gate.sh",

@@ -102,6 +102,7 @@ cp "$BUDGET_LIB" "$W/scripts/workflow/installation-budget.sh"
 cp "$ROOT/scripts/workflow/codex-p1-snapshot-retry.py" "$W/scripts/workflow/"
 cp "$ROOT/scripts/workflow/required-check-generation.sh" "$W/scripts/workflow/"
 cp "$ROOT/scripts/gate-api-lineage-blocking.sh" "$W/scripts/"
+cp "$ROOT/scripts/lib/check-suite-currency.sh" "$W/scripts/lib/"  # #3070, sourced by the helper
 cp "$ROOT/scripts/lib/gh-retry-helpers.sh" "$W/scripts/lib/"
 chmod +x "$W/scripts/workflow/codex-p1-snapshot-retry.py" "$W/scripts/gate-api-lineage-blocking.sh"
 
@@ -277,6 +278,23 @@ m = re.fullmatch(r"/pulls/(\d+)", path)
 if m and method == "GET":
     out({"number": int(m.group(1)), "head": {"sha": os.environ.get("PR_HEAD", "")},
          "base": {"sha": "c" * 40, "ref": "main"}, "user": {"login": "nathanjohnpayne"}}, jq)
+m = re.fullmatch(r"/actions/runs", path)
+if m and method == "GET":
+    # #3070: the lineage helper maps the shared Checks-API suite (2) to its
+    # workflow run. SHARED_SUPERSEDED=1 adds a newer run of that workflow
+    # and event, so GitHub would ignore the suite; WRUNS_FAIL=1 is a read
+    # the token cannot make (no actions: read).
+    if os.environ.get("WRUNS_FAIL") == "1":
+        sys.stderr.write("HTTP 403: Resource not accessible by integration\n"); sys.exit(1)
+    wr = [{"id": 500, "workflow_id": 50, "check_suite_id": 2, "event": "pull_request",
+           "name": "Auto-clear blocking labels"},
+          {"id": int(os.environ.get("NATIVE_RUN_ID", "1")), "workflow_id": 60,
+           "check_suite_id": int(os.environ.get("NATIVE_SUITE", "1")),
+           "event": "pull_request", "name": "gate"}]
+    if os.environ.get("SHARED_SUPERSEDED") == "1":
+        wr.append({"id": 501, "workflow_id": 50, "check_suite_id": 3, "event": "pull_request",
+                   "name": "Auto-clear blocking labels"})
+    out({"total_count": len(wr), "workflow_runs": wr}, jq)
 log("UNEXPECTED " + endpoint)
 sys.stderr.write(f"unexpected gh call: {method} {endpoint}\n"); sys.exit(3)
 PY

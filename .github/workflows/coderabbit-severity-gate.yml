@@ -107,6 +107,19 @@ jobs:
   coderabbit-severity-gate:
     name: CodeRabbit unresolved blocking findings
     runs-on: ubuntu-latest
+    # #3070: the workflow map above plus `actions: read`, which
+    # scripts/gate-api-lineage-blocking.sh needs to check that GitHub still
+    # counts the blocking Checks-API run's check suite (GET
+    # /actions/runs?head_sha=). Without it that read 403s and the budget
+    # arm's native run fails closed. Job-level `permissions:` replaces the
+    # workflow map wholesale, so every scope this job uses is listed; the
+    # scheduled sweep keeps the workflow map.
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      issues: read
+      checks: write
     # Event-driven path. The scheduled sweep below runs the same gate but
     # on every open PR via the Checks API; gating this job away from the
     # sweep's events avoids paying for an empty no-op run.

@@ -18,9 +18,27 @@
 #      conclusion other than success / neutral / skipped.
 #   4. No listed Checks-API run shares a check suite with the caller's own
 #      job-native run.
+#   5. GitHub still counts the check suite of EVERY listed Checks-API run:
+#      read from one paginated `GET /actions/runs?head_sha=<HEAD_SHA>`, the
+#      suite maps to a workflow run that is the newest run of its workflow
+#      and event on the head, for an event GitHub evaluates for pull
+#      requests (#3070; the rule is scripts/lib/check-suite-currency.sh,
+#      shared with scripts/required-check-suite-eligibility.sh).
 #
-# Anything else (a failed read, a malformed answer, any condition unmet)
-# exits 1 with the reason on stdout. Usage errors exit 2.
+# Exit status, with the reason on stdout:
+#   0  established: all five conditions hold.
+#   1  not established: conditions 1-4 (a failed read or malformed answer of
+#      the check-run listing, or any of those conditions unmet).
+#   2  usage error.
+#   3  superseded suite: conditions 1-4 hold, but a blocking Checks-API run
+#      sits in a check suite GitHub no longer counts, so it blocks nothing.
+#   4  suite eligibility unverifiable: conditions 1-4 hold, but condition 5
+#      cannot be checked: the shared rule is missing, the workflow-run
+#      listing cannot be read (a read error, a rate limit, a token without
+#      `actions: read`), it is malformed or incomplete, or a Checks-API
+#      run's suite maps to no listed workflow run.
+# Every non-zero exit means "do not conclude non-failing". Callers that only
+# test for 0 keep working; 3 and 4 let a caller say why (#3070).
 #
 # Why each condition is there. The event-driven job of
 # merge-clearance-gate.yml concludes its job-native run non-failing while
@@ -46,13 +64,27 @@
 #     caller then keeps its job-native run failing. Condition 1 is what makes
 #     condition 4 checkable: when the shared suite is the caller's own, the
 #     listing shows only one of the two, and either way a condition fails.
+#   - filter=latest is per suite, not per workflow (#3070). The shared suite
+#     belongs to whichever workflow run came first on the head, and once
+#     that workflow runs again on the head with the same event (Auto-clear
+#     blocking labels does on every label change), GitHub ignores every run
+#     in it, the red Checks-API run included. Without condition 5 the
+#     caller's non-failing job-native run would then be the only counted run
+#     of the context and would satisfy it on its own (nathanpaynedotcom#1641
+#     carried such a superseded shared suite). Anything that prevents
+#     checking condition 5 is treated as if it failed.
 #
 # A pass is a statement about this instant. A later Checks-API write can
 # still change the lineage; every writer there publishes green only from its
 # own evaluation of a cleared head, and the publisher withholds a verdict
-# whenever a newer hold was opened after its pass began.
+# whenever a newer hold was opened after its pass began. A later run of the
+# shared suite's workflow can also supersede that suite after this pass,
+# which no re-check here can see; moving the Checks-API lineage off
+# GITHUB_TOKEN-created check runs (#3070 part 1) is what removes that.
 
 set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 if [ $# -ne 4 ]; then
   echo "Usage: $0 <REPO> <HEAD_SHA> <CHECK_NAME> <RUN_ID>" >&2
@@ -130,8 +162,88 @@ verdict=$(printf '%s\n' "$runs" | jq -rs --arg run "$RUN_ID" "$VERDICT_JQ" 2>/de
   exit 1
 }
 
-echo "$verdict"
 case "$verdict" in
-  "established: "*) exit 0 ;;
-  *) exit 1 ;;
+  "established: "*) ;;
+  *) echo "$verdict"; exit 1 ;;
+esac
+
+# Condition 5 (#3070): GitHub still counts every listed Checks-API run's
+# suite. Read only once conditions 1-4 hold, so a run that would fail anyway
+# spends no request on it.
+unverifiable() {
+  echo "suite eligibility unverifiable: $*; the blocking Checks-API run may sit in a suite GitHub ignores, so it is not relied on (#3070)"
+  exit 4
+}
+CHECK_SUITE_CURRENCY_JQ=""
+# shellcheck source=scripts/lib/check-suite-currency.sh
+. "$SCRIPT_DIR/lib/check-suite-currency.sh" 2>/dev/null || CHECK_SUITE_CURRENCY_JQ=""
+[ -n "$CHECK_SUITE_CURRENCY_JQ" ] \
+  || unverifiable "scripts/lib/check-suite-currency.sh is missing or unreadable"
+
+# One object per page: the page's total_count and its runs, projected to the
+# fields the rule reads. A failed read covers a missing `actions: read`
+# scope (403) and a rate limit alike.
+if ! wruns=$(gh api --paginate -X GET "repos/$REPO/actions/runs" \
+    -f head_sha="$HEAD_SHA" -f per_page=100 \
+    --jq '{total: .total_count,
+           runs: [.workflow_runs[] | {id, workflow_id, check_suite_id, event, name}]}' 2>/dev/null); then
+  unverifiable "could not read the workflow runs on $HEAD_SHA"
+fi
+
+SUITE_JQ=$(cat <<'JQ'
+  def num($k): (.[$k] | type) == "number";
+  (($pages | length) > 0
+   and all($pages[]; type == "object" and (.total | type) == "number"
+           and (.runs | type) == "array"
+           and all(.runs[]; type == "object" and num("id") and num("workflow_id")
+                   and num("check_suite_id") and (.event | type) == "string")))
+  as $shaped
+  | if ($shaped | not) then
+      "unverifiable: the workflow-run listing has an unexpected shape"
+    else
+      ([ $pages[].runs[] ]) as $runs
+      | if ([ $pages[].total ] | unique | length) != 1
+           or ($runs | map(.id) | unique | length) != $pages[0].total then
+          # The listing is capped (GitHub returns at most 1,000 runs for a
+          # head_sha search) or moved between pages: a missing newer run
+          # would make a superseded suite look current.
+          "unverifiable: the workflow-run listing is incomplete (\($runs | length) listed, total_count \([ $pages[].total ] | unique | map(tostring) | join("/")))"
+        else
+          suite_currency_index($runs) as $idx
+          | ([ $api[] | . + {cur: $idx[.suite | tostring]} ]) as $api
+          | ([ $api[] | select(.cur == null) ]) as $unmapped
+          | ([ $api[] | select(.cur != null and (.cur.current | not)) ]) as $stale
+          | if ($unmapped | length) > 0 then
+              "unverifiable: Checks-API run(s) " + ([ $unmapped[] | "\(.id) in suite \(.suite)" ] | join(", "))
+              + " map to no workflow run listed on the head"
+            elif ($stale | length) > 0 then
+              "superseded: " + ([ $stale[]
+                | "Checks-API run \(.id) sits in suite \(.suite) of '\(.cur.name // "?")' (run \(.cur.run), \(.cur.event)), "
+                  + (if .cur.by then "superseded by run \(.cur.by)" else "an event GitHub does not evaluate for pull requests" end)
+                ] | join("; "))
+            else
+              "current: " + ([ $api[] | "suite \(.suite) is run \(.cur.run) of '\(.cur.name // "?")' (\(.cur.event)), the newest of its workflow and event" ] | unique | join("; "))
+            end
+        end
+    end
+JQ
+)
+
+api_json=$(printf '%s\n' "$runs" | jq -cs '[ .[] | select(.app == "github-actions" and .ext == "") ]' 2>/dev/null) \
+  || unverifiable "could not re-read the Checks-API runs"
+suite_verdict=$(printf '%s\n' "$wruns" \
+    | jq -rs --argjson api "$api_json" ". as \$pages | $CHECK_SUITE_CURRENCY_JQ $SUITE_JQ" 2>/dev/null) \
+  || unverifiable "could not parse the workflow runs on $HEAD_SHA"
+
+case "$suite_verdict" in
+  "current: "*)
+    echo "$verdict; GitHub counts the blocking suite(s): ${suite_verdict#current: }"
+    exit 0 ;;
+  "superseded: "*)
+    echo "blocking check sits in a superseded suite: ${suite_verdict#superseded: }. GitHub ignores every run in that suite, so the Checks-API run does not keep the head blocked and this run must not conclude non-failing (#3070)"
+    exit 3 ;;
+  "unverifiable: "*)
+    unverifiable "${suite_verdict#unverifiable: }" ;;
+  *)
+    unverifiable "unrecognised suite verdict" ;;
 esac
