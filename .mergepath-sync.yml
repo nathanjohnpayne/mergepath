@@ -480,6 +480,15 @@ paths:
     # Pure workflow-grouped reduction shared by verification and routing.
     type: canonical
     consumers: all
+  - path: scripts/lib/check-suite-currency.sh
+    # #3070: GitHub's latest-suite-per-workflow-and-event rule as jq
+    # definitions, written once. Hard-sourced by
+    # scripts/gate-api-lineage-blocking.sh (the #2247 pending arm, which
+    # exits 4, unverifiable, without it) and by
+    # scripts/required-check-suite-eligibility.sh; both declare it in
+    # requires:.
+    type: canonical
+    consumers: all
   # Dependabot commit provenance: every commit on a Dependabot-opened PR must
   # be Dependabot-authored, GitHub-committed and signature-verified before
   # the Dependabot lane applies. HARD-sourced by merge-clearance-gate.sh and
@@ -1028,9 +1037,11 @@ paths:
     # count only the latest check suite of each workflow (per event), and
     # names a required context whose only runs sit in a superseded suite.
     # gh-pr-guard.sh prints it under a BLOCKED merge refusal; nothing gates
-    # on it.
+    # on it. #3070: the rule itself lives in the shared lib it sources.
     type: canonical
     consumers: all
+    requires:
+      - "scripts/lib/check-suite-currency.sh"
   - path: tests/test_required_check_suite_eligibility.sh
     # Hard-run by check_gh_as_author.
     type: canonical
@@ -1042,9 +1053,13 @@ paths:
     # trusted checkout before concluding its job-native run non-failing while
     # clearance is pending. Absent, that step leaves the native run failing
     # (the pre-#2247 behaviour), so it degrades safely, but it must travel
-    # with the workflow for the fix to reach a consumer.
+    # with the workflow for the fix to reach a consumer. #3070: it sources
+    # the shared latest-suite rule; absent, it reports the suite unverifiable
+    # and the native run fails, again safely.
     type: canonical
     consumers: all
+    requires:
+      - "scripts/lib/check-suite-currency.sh"
   # #2881: records Codex findings that arrive after a PR merged as a durable
   # follow-up issue. Invoked by .github/workflows/late-codex-findings.yml.
   - path: scripts/late-codex-findings.sh

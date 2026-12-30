@@ -187,7 +187,14 @@ jobs:
     # under the required-check name, so `checks: write` is needed here.
     # Job-level `permissions:` REPLACES the workflow map above wholesale, so
     # every scope this job uses has to be listed, not just the new one.
+    #
+    # #3070: `actions: read` lets the #2247 lineage confirmation map the
+    # blocking Checks-API run's check suite to its workflow run and check
+    # that GitHub still counts it (GET /actions/runs?head_sha=). Without it
+    # that read 403s and the helper reports the suite unverifiable, so the
+    # pending arm fails closed rather than open.
     permissions:
+      actions: read
       contents: read
       pull-requests: read
       issues: read
@@ -682,6 +689,14 @@ jobs:
         # status function in the condition, so the implicit success() also
         # skips it after any earlier failed step or a cancellation.
         #
+        # #3070: the helper also requires that GitHub still counts the
+        # blocking run's check suite, since a superseded shared suite blocks
+        # nothing and the non-failing native run would then satisfy the
+        # context alone. Its exit 3 (superseded) and 4 (unverifiable: a read
+        # error, a rate limit, a missing `actions: read`) set
+        # `refusal`, which the report step turns into its own error text so
+        # that red is not mistaken for a review finding.
+        #
         # #2286: it also runs for a run that did not evaluate (the budget
         # guard skipped it, or the script failed on the exhausted
         # installation budget), whose phase 2 closed this run's own hold
@@ -702,11 +717,20 @@ jobs:
             echo "::warning::$helper is not on the default branch; the native run stays failing while clearance is pending (#2247)."
             exit 0
           fi
-          if "$helper" "$REPO" "$HEAD_SHA" "$CHECK_NAME" "$RUN_ID"; then
-            echo "api_blocking=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Could not confirm the Checks-API lineage blocks $HEAD_SHA; the native run stays failing (#2247)."
-          fi
+          # The runner starts this step with `bash -e`, which `set -uo
+          # pipefail` does not turn off, so the status is captured with ||:
+          # a bare call would end the step on exit 3 or 4 before `refusal`
+          # is written, and skip the report step that names it.
+          rc=0
+          "$helper" "$REPO" "$HEAD_SHA" "$CHECK_NAME" "$RUN_ID" || rc=$?
+          case "$rc" in
+            0) echo "api_blocking=true" >> "$GITHUB_OUTPUT" ;;
+            3) echo "refusal=superseded" >> "$GITHUB_OUTPUT"
+               echo "::warning::The blocking Checks-API run on $HEAD_SHA sits in a superseded check suite that GitHub no longer counts; the native run stays failing (#3070)." ;;
+            4) echo "refusal=unverifiable" >> "$GITHUB_OUTPUT"
+               echo "::warning::Could not verify that GitHub still counts the blocking Checks-API run's check suite on $HEAD_SHA; the native run stays failing (#3070)." ;;
+            *) echo "::warning::Could not confirm the Checks-API lineage blocks $HEAD_SHA; the native run stays failing (#2247)." ;;
+          esac
           exit 0
 
       - name: Report gate verdict
@@ -727,16 +751,34 @@ jobs:
         # human-controlled hold, a Dependabot head without approval, a
         # fail-closed applicability fallback, an infra exit, a missing
         # verdict line) still fails here.
+        #
+        # #3070: when the lineage step refused because the blocking
+        # Checks-API run sits in a superseded suite, or because that could
+        # not be verified, the run still fails, under its own error title:
+        # the head is not blocked by a review finding of this run but by the
+        # gate declining to rely on a Checks-API run GitHub may ignore.
         env:
           RC: ${{ steps.gate.outputs.rc }}
           VERDICT: ${{ steps.gate.outputs.verdict }}
           PENDING: ${{ steps.gate.outputs.pending }}
           API_BLOCKING: ${{ steps.lineage.outputs.api_blocking }}
+          LINEAGE_REFUSAL: ${{ steps.lineage.outputs.refusal }}
           BUDGET_SKIP: ${{ steps.budget.outputs.skip }}
           RATE_LIMITED: ${{ steps.gate.outputs.rate_limited }}
           FP_SKIP: ${{ steps.fp.outputs.skip }}
         run: |
           set -euo pipefail
+          # #3070: the lineage step's refusal, as its own error. Says nothing
+          # when there is none, and decides nothing: every caller still exits
+          # non-zero right after it.
+          lineage_refusal_note() {
+            case "${LINEAGE_REFUSAL:-}" in
+              superseded)
+                echo "::error title=Blocking check sits in a superseded suite (#3070)::The Checks-API run that blocks this head sits in a check suite GitHub no longer counts (a newer run of the same workflow and event exists on the head, or the suite's run is for an event GitHub does not evaluate for pull requests; the lineage step's log names which), so it cannot carry the block. This job-native run fails instead. This is not a review finding: the gate refuses to rely on a run GitHub ignores." ;;
+              unverifiable)
+                echo "::error title=Suite eligibility unverifiable (#3070)::Could not verify that GitHub still counts the check suite of the Checks-API run that blocks this head (a failed workflow-run read, a rate limit, a missing actions: read, or a suite with no listed workflow run). This job-native run fails instead. This is not a review finding." ;;
+            esac
+          }
           # #2920: the review inputs on this head match the newest published
           # verdict, a completed success carrying their fingerprint, so this
           # run evaluated nothing and left that verdict standing. A success is
@@ -759,6 +801,7 @@ jobs:
               echo "::notice::Merge clearance was NOT evaluated on this head: the installation API budget is short or exhausted (#2286). This job-native run concludes non-failing by design; the Checks-API run of the same name carries the block until the publisher re-evaluates the head after the budget resets."
               exit 0
             fi
+            lineage_refusal_note
             echo "::error::Merge clearance was not evaluated (installation API budget, #2286), and the Checks-API lineage could not be confirmed to block, so the job-native run fails."
             exit 1
           fi
@@ -774,6 +817,9 @@ jobs:
              && [ "$API_BLOCKING" = true ]; then
             echo "::notice::Merge clearance is PENDING: external review has not cleared this head yet. This job-native run concludes non-failing by design (#2247); the Checks-API run of the same name carries the block until clearance."
             exit 0
+          fi
+          if [ "$RC" -eq 1 ] && [ "$VERDICT" = blocked ] && [ "$PENDING" = true ]; then
+            lineage_refusal_note
           fi
           exit "$RC"
 

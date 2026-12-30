@@ -5263,6 +5263,13 @@ t30_run() {  # <body> ; runs in $T30/wd with env from caller
   ( cd "$T30/wd" && GH_LOG="$T30/gh.log" PATH="$T30/bin:$PATH" \
       GITHUB_OUTPUT="$T30/out.txt" RUNNER_TEMP="$T30" bash -c "$1" 2>&1 )
 }
+# Like t30_run, but with the shell options the runner starts every `run:`
+# step with (`bash -eo pipefail`; #3070: a bare helper call that exits 3 or
+# 4 ends the step there, before it writes `refusal`).
+t30_run_e() {  # <body>
+  ( cd "$T30/wd" && GH_LOG="$T30/gh.log" PATH="$T30/bin:$PATH" \
+      GITHUB_OUTPUT="$T30/out.txt" RUNNER_TEMP="$T30" bash -e -o pipefail -c "$1" 2>&1 )
+}
 t30_reset() { : > "$T30/gh.log"; : > "$T30/out.txt"; }
 # Never fails: an unset output is an empty answer, and the suite runs errexit.
 t30_out() { { grep "^$1=" "$T30/out.txt" || true; } | tail -1 | cut -d= -f2-; }
@@ -5310,12 +5317,25 @@ echo; echo "--- Test 30c (#2247): scripts/gate-api-lineage-blocking.sh"
 HELPER="$ROOT/scripts/gate-api-lineage-blocking.sh"
 mkdir -p "$T30/hbin"
 # Stub gh: records argv, answers the check-runs listing from T30_RUNS (one
-# JSON object per line, already in the helper's --jq projection).
+# JSON object per line, already in the helper's --jq projection) and, since
+# #3070, the workflow-run listing from T30_WRUNS (one page object per line,
+# also projected). Unset, T30_WRUNS maps every suite these cases use to the
+# newest run of its own workflow, so GitHub counts each of them.
 cat > "$T30/hbin/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$GH_LOG"
 [ "${T30_GH_FAIL:-0}" = 1 ] && exit 1
-printf '%s' "${T30_RUNS:-}"
+case "$*" in
+  *"/actions/runs "*)
+    [ "${T30_WR_FAIL:-0}" = 1 ] && { echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; }
+    if [ -n "${T30_WRUNS+set}" ]; then
+      printf '%s' "$T30_WRUNS"
+    else
+      printf '%s' '{"total":5,"runs":[{"id":777,"workflow_id":1,"check_suite_id":10,"event":"pull_request","name":"Merge Clearance Gate"},{"id":700,"workflow_id":2,"check_suite_id":11,"event":"pull_request","name":"Other"},{"id":620,"workflow_id":3,"check_suite_id":20,"event":"pull_request","name":"Auto-clear blocking labels"},{"id":621,"workflow_id":4,"check_suite_id":21,"event":"pull_request","name":"Lint"},{"id":622,"workflow_id":5,"check_suite_id":30,"event":"pull_request","name":"Foreign"}]}'
+    fi
+    ;;
+  *) printf '%s' "${T30_RUNS:-}" ;;
+esac
 exit 0
 STUB
 chmod +x "$T30/hbin/gh"
@@ -5374,6 +5394,94 @@ else
   fail "#2247 lineage helper wrong:$bad"
 fi
 
+echo; echo "--- Test 30g (#3070): the lineage helper refuses a blocking run in a suite GitHub ignores"
+# filter=latest picks the newest run per check SUITE, but required checks
+# count only the newest suite per workflow and event. The Checks-API lineage
+# joins whichever Actions suite came first on the head; once that workflow
+# runs again there, the red Checks-API run is ignored and a non-failing
+# job-native run alone satisfies the context. Before #3070 the helper never
+# read the workflow runs, so the superseded and unverifiable cases below
+# exited 0 and the pending arm concluded non-failing.
+wpage() {  # <total> <run objects...> -> one projected page
+  local total=$1; shift
+  local IFS=,
+  printf '{"total":%s,"runs":[%s]}' "$total" "$*"
+}
+wrun() {  # <run id> <workflow id> <suite> <event> [name]
+  printf '{"id":%s,"workflow_id":%s,"check_suite_id":%s,"event":"%s","name":"%s"}' "$1" "$2" "$3" "$4" "${5:-W$2}"
+}
+OWN_W=$(wrun 777 1 10 pull_request "Merge Clearance Gate")
+SHARED_W=$(wrun 620 3 20 pull_request "Auto-clear blocking labels")
+NEWER_W=$(wrun 640 3 25 pull_request "Auto-clear blocking labels")
+RED_API="$OWN$nl$(api 9 completed failure 20)"
+t30f() {  # <wruns> [extra env assignment...] -> "rc|first line of stdout"
+  local w=$1; shift
+  : > "$T30/gh.log"
+  set +e
+  HOUT=$(env "$@" T30_RUNS="$RED_API" T30_WRUNS="$w" GH_LOG="$T30/gh.log" PATH="$T30/hbin:$PATH" \
+         "$HELPER" o/r "$SHA30" "Merge clearance gate" 777 2>&1)
+  HRC=$?
+  set -e
+  printf '%s|%s' "$HRC" "$(printf '%s\n' "$HOUT" | head -1)"
+}
+bad=""
+# Normal: the shared suite is the newest of its workflow and event.
+r=$(t30f "$(wpage 2 "$OWN_W" "$SHARED_W")")
+case "$r" in "0|established: "*"GitHub counts the blocking suite"*) ;; *) bad="$bad current($r)";; esac
+grep -q "actions/runs" "$T30/gh.log" || bad="$bad current-no-read"
+grep -q "head_sha=$SHA30" "$T30/gh.log" || bad="$bad current-head"
+# A newer run of the same workflow with ANOTHER event does not supersede it.
+r=$(t30f "$(wpage 3 "$OWN_W" "$SHARED_W" "$(wrun 650 3 26 push)")")
+case "$r" in 0\|*) ;; *) bad="$bad other-event-current($r)";; esac
+# Superseded: a newer run of the shared suite's workflow and event exists.
+r=$(t30f "$(wpage 3 "$OWN_W" "$SHARED_W" "$NEWER_W")")
+case "$r" in "3|blocking check sits in a superseded suite: "*"superseded by run 640"*) ;; *) bad="$bad superseded($r)";; esac
+# Superseded across pages, in either order.
+r=$(t30f "$(wpage 3 "$NEWER_W")$nl$(wpage 3 "$OWN_W" "$SHARED_W")")
+case "$r" in 3\|*) ;; *) bad="$bad superseded-paged($r)";; esac
+# Superseded: the shared suite's run is for an event GitHub does not evaluate.
+r=$(t30f "$(wpage 2 "$OWN_W" "$(wrun 620 3 20 workflow_dispatch)")")
+case "$r" in "3|"*"an event GitHub does not evaluate"*) ;; *) bad="$bad unevaluated-event($r)";; esac
+# Unverifiable: the read fails (a 403 without actions: read, a rate limit).
+r=$(t30f "" T30_WR_FAIL=1)
+case "$r" in "4|suite eligibility unverifiable: could not read the workflow runs"*) ;; *) bad="$bad read-fail($r)";; esac
+# Unverifiable: the suite maps to no listed workflow run.
+r=$(t30f "$(wpage 1 "$OWN_W")")
+case "$r" in "4|suite eligibility unverifiable: "*"map to no workflow run"*) ;; *) bad="$bad unmapped($r)";; esac
+# Unverifiable: the listing is capped or moved between pages.
+r=$(t30f "$(wpage 1200 "$OWN_W" "$SHARED_W")")
+case "$r" in "4|"*"incomplete"*) ;; *) bad="$bad capped($r)";; esac
+r=$(t30f "$(wpage 2 "$OWN_W" "$SHARED_W")$nl$(wpage 3 "$SHARED_W")")
+case "$r" in "4|"*) ;; *) bad="$bad page-drift($r)";; esac
+# Unverifiable: a malformed, shapeless or empty answer.
+r=$(t30f 'not json'); case "$r" in 4\|*) ;; *) bad="$bad malformed($r)";; esac
+r=$(t30f '{"total":1,"runs":[{"id":620,"workflow_id":3,"event":"pull_request"}]}')
+case "$r" in "4|"*"unexpected shape"*) ;; *) bad="$bad no-suite-field($r)";; esac
+r=$(t30f ''); case "$r" in 4\|*) ;; *) bad="$bad empty($r)";; esac
+# Unverifiable: the shared rule is missing next to the helper.
+T30L="$T30/nolib"; mkdir -p "$T30L/scripts"; cp "$HELPER" "$T30L/scripts/"
+set +e
+LOUT=$(T30_RUNS="$RED_API" GH_LOG="$T30/gh.log" PATH="$T30/hbin:$PATH" \
+       "$T30L/scripts/gate-api-lineage-blocking.sh" o/r "$SHA30" "Merge clearance gate" 777 2>&1)
+LRC=$?
+set -e
+{ [ "$LRC" = 4 ] && printf '%s' "$LOUT" | grep -q 'check-suite-currency.sh is missing'; } || bad="$bad no-lib($LRC)"
+# Conditions 1-4 still come first: a failing one exits 1 without spending
+# the workflow-run read.
+: > "$T30/gh.log"
+set +e
+T30_RUNS="$OWN$nl$(api 9 completed success 20)" T30_WRUNS="$(wpage 3 "$OWN_W" "$SHARED_W" "$NEWER_W")" \
+  GH_LOG="$T30/gh.log" PATH="$T30/hbin:$PATH" "$HELPER" o/r "$SHA30" "Merge clearance gate" 777 >/dev/null 2>&1
+LRC=$?
+set -e
+[ "$LRC" = 1 ] || bad="$bad green-first($LRC)"
+grep -q "actions/runs" "$T30/gh.log" && bad="$bad green-read-runs"
+if [ -z "$bad" ]; then
+  pass "#3070: the lineage helper is established only while GitHub counts the blocking suite; superseded exits 3, unverifiable exits 4"
+else
+  fail "#3070 lineage helper suite eligibility wrong:$bad"
+fi
+
 echo; echo "--- Test 30d (#2247): lineage confirmation, native conclusion and the Checks-API write"
 # Lineage step with a stand-in helper.
 bad=""
@@ -5388,7 +5496,7 @@ t30_lin() {  # <helper-rc|absent> ; writes the api_blocking output to $T30/lin.r
   fi
   : > "$T30/helper-args"
   set +e
-  LOUT=$(REPO=o/r HEAD_SHA="$SHA30" RUN_ID=777 CHECK_NAME="Merge clearance gate" t30_run "$LIN_BODY")
+  LOUT=$(REPO=o/r HEAD_SHA="$SHA30" RUN_ID=777 CHECK_NAME="Merge clearance gate" t30_run_e "$LIN_BODY")
   LRC=$?
   set -e
   { [ "$LRC" = 0 ] || echo "step-failed"; t30_out api_blocking; } > "$T30/lin.res"
@@ -5400,6 +5508,17 @@ printf '%s' "$LOUT" | grep -q '::warning::' || bad="$bad helper-no-warn"
 t30_lin 2; [ -z "$(cat "$T30/lin.res")" ] || bad="$bad helper-usage"
 t30_lin absent; [ -z "$(cat "$T30/lin.res")" ] || bad="$bad helper-absent"
 printf '%s' "$LOUT" | grep -q '::warning::' || bad="$bad absent-warn"
+# #3070: a superseded or unverifiable suite leaves api_blocking unset and
+# names the refusal; a plain "not established" names none.
+# Each refusal also leaves the step itself succeeding under `bash -e`, so
+# the report step runs and can name it (lin.res holds "step-failed" if not).
+t30_lin 3; [ -z "$(cat "$T30/lin.res")" ] || bad="$bad helper-superseded"
+[ "$(t30_out refusal)" = superseded ] || bad="$bad refusal-superseded"
+printf '%s' "$LOUT" | grep -q '::warning::.*superseded check suite' || bad="$bad superseded-warn"
+t30_lin 4; [ -z "$(cat "$T30/lin.res")" ] || bad="$bad helper-unverifiable"
+[ "$(t30_out refusal)" = unverifiable ] || bad="$bad refusal-unverifiable"
+t30_lin 1; [ -z "$(t30_out refusal)" ] || bad="$bad refusal-on-plain-no"
+t30_lin 0; [ -z "$(t30_out refusal)" ] || bad="$bad refusal-on-ok"
 rm -f "$T30/wd/scripts/gate-api-lineage-blocking.sh"
 # Report step: the full conjunction, and nothing less.
 rv2() { RC="$1" VERDICT="$2" PENDING="$3" API_BLOCKING="$4" t30_run "$RV2_BODY" >/dev/null 2>&1; }
@@ -5414,6 +5533,36 @@ rv2 3 absent true true     && bad="$bad rv-unknown-rc"
 rv2 0 pass '' ''           || bad="$bad rv-pass"
 RVOUT=$(RC=1 VERDICT=blocked PENDING=true API_BLOCKING=true t30_run "$RV2_BODY")
 printf '%s' "$RVOUT" | grep -q '::notice::Merge clearance is PENDING' || bad="$bad rv-notice"
+# #3070: a refused lineage still fails the native run, under its own error
+# title, on the pending arm and on the #2286 budget arm alike; a real block
+# carries no such text.
+rv3() {  # <refusal> [NAME=value...] ; sets RV3_OUT and RV3_RC
+  local ref=$1; shift
+  set +e
+  RV3_OUT=$(
+    for kv in "$@"; do export "${kv?}"; done
+    RC=1 VERDICT=blocked PENDING=true API_BLOCKING='' LINEAGE_REFUSAL="$ref" t30_run "$RV2_BODY"
+  )
+  RV3_RC=$?
+  set -e
+}
+rv3 superseded
+{ [ "$RV3_RC" != 0 ] && printf '%s' "$RV3_OUT" | grep -q '::error title=Blocking check sits in a superseded suite (#3070)::'; } \
+  || bad="$bad rv-superseded($RV3_RC)"
+printf '%s' "$RV3_OUT" | grep -q '::notice::' && bad="$bad rv-superseded-notice"
+rv3 unverifiable
+{ [ "$RV3_RC" != 0 ] && printf '%s' "$RV3_OUT" | grep -q '::error title=Suite eligibility unverifiable (#3070)::'; } \
+  || bad="$bad rv-unverifiable($RV3_RC)"
+rv3 superseded BUDGET_SKIP=true
+{ [ "$RV3_RC" != 0 ] && printf '%s' "$RV3_OUT" | grep -q 'superseded suite (#3070)' \
+  && printf '%s' "$RV3_OUT" | grep -q '#2286'; } || bad="$bad rv-budget-superseded($RV3_RC)"
+rv3 ''
+{ [ "$RV3_RC" != 0 ] && ! printf '%s' "$RV3_OUT" | grep -q '#3070'; } || bad="$bad rv-no-refusal($RV3_RC)"
+set +e
+RV3_OUT=$(RC=1 VERDICT=blocked PENDING=false API_BLOCKING='' LINEAGE_REFUSAL=superseded t30_run "$RV2_BODY")
+RV3_RC=$?
+set -e
+{ [ "$RV3_RC" != 0 ] && ! printf '%s' "$RV3_OUT" | grep -q '#3070'; } || bad="$bad rv-real-block-refusal($RV3_RC)"
 # The same pending verdict still closes the Checks-API hold as FAILURE.
 # #906 also binds this write to the trusted default revision. Both fake
 # reads must agree so the later clearance case exercises a genuine success.

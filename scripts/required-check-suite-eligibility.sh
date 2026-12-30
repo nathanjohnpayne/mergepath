@@ -54,6 +54,13 @@
 
 set -euo pipefail
 
+# The latest-suite rule itself lives in one place, shared with the #2247
+# pending arm's lineage helper (#3070).
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+CHECK_SUITE_CURRENCY_JQ=""
+# shellcheck source=scripts/lib/check-suite-currency.sh
+. "$SCRIPT_DIR/lib/check-suite-currency.sh" 2>/dev/null || CHECK_SUITE_CURRENCY_JQ=""
+
 usage() {
   echo "Usage: $0 <owner/repo> <pr-number>" >&2
   exit 2
@@ -72,6 +79,8 @@ PR=$2
 for tool in gh jq; do
   command -v "$tool" >/dev/null 2>&1 || not_established "required tool '$tool' not found on PATH"
 done
+[ -n "$CHECK_SUITE_CURRENCY_JQ" ] \
+  || not_established "scripts/lib/check-suite-currency.sh is missing or unreadable"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/required-check-suite-eligibility.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
@@ -171,20 +180,11 @@ fi
 # The rule lives in a quoted heredoc: bash 3.2 mis-parses parentheses inside
 # a single-quoted argument of $( ).
 RULE_JQ=$(cat <<'JQ'
-def evaluated_events:
-  ["push", "pull_request", "pull_request_review", "pull_request_target",
-   "deployment", "deployment_status"];
 def green: . as $c | ["success", "neutral", "skipped"] | index($c) != null;
 def state: if .status == "completed" then (.conclusion // "unknown") else "pending" end;
 
 ([ $wr[0][]?.workflow_runs[]? ]) as $runs
-| ($runs | map({key: (.check_suite_id | tostring),
-                value: {workflow: .workflow_id, name: .name, event: .event, run: .id}})
-          | from_entries) as $suite
-| ($runs | map(select(.event as $e | evaluated_events | index($e)))
-         | group_by([.workflow_id, .event]) | map(max_by(.id))) as $current
-| ($current | map({key: (.check_suite_id | tostring), value: true}) | from_entries) as $is_current
-| ($current | map({key: "\(.workflow_id)|\(.event)", value: .id}) | from_entries) as $current_run
+| suite_currency_index($runs) as $suite
 | ([ $st[0][]?[]? ]) as $statuses
 | [ $cr[]
     | . as $entry
@@ -194,9 +194,8 @@ def state: if .status == "completed" then (.conclusion // "unknown") else "pendi
         | (.check_suite.id | tostring) as $s
         | if (.app.slug // "") != "github-actions" then . + {class: "counted"}
           elif $suite[$s] == null then . + {class: "unmapped"}
-          elif $is_current[$s] then . + {class: "counted"}
-          else . + {class: "superseded", origin: $suite[$s],
-                    by: $current_run["\($suite[$s].workflow)|\($suite[$s].event)"]}
+          elif $suite[$s].current then . + {class: "counted"}
+          else . + {class: "superseded", origin: $suite[$s], by: $suite[$s].by}
           end ] as $classified
     | [ $classified[] | select(.class != "superseded") | state ] as $counted
     | ([ $statuses[] | select((.context | ascii_downcase) == ($entry.context | ascii_downcase)) ]
@@ -229,7 +228,7 @@ JQ
 )
 
 if ! jq -n --slurpfile wr "$WORK/workflow-runs.json" --slurpfile st "$WORK/statuses.json" \
-    --slurpfile cr "$WORK/check-runs.jsonl" "$RULE_JQ" >"$WORK/verdicts.json" 2>/dev/null; then
+    --slurpfile cr "$WORK/check-runs.jsonl" "$CHECK_SUITE_CURRENCY_JQ $RULE_JQ" >"$WORK/verdicts.json" 2>/dev/null; then
   not_established "could not evaluate the required checks on $HEAD_SHA"
 fi
 
