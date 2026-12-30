@@ -89,6 +89,20 @@ BASE_REF=$(jq -r '.base.ref // empty' "$WORK/pr.json" 2>/dev/null) || BASE_REF="
 if ! gh api "repos/$REPO/branches/$BASE_REF" >"$WORK/branch.json" 2>/dev/null; then
   not_established "could not read branch '$BASE_REF' of $REPO"
 fi
+# A null or shapeless answer is not "no required checks": a protected branch
+# must carry its required_status_checks with array fields.
+if ! jq -e '
+    type == "object" and (.protected | type) == "boolean"
+    and (if .protected then
+           (.protection.required_status_checks | type) == "object"
+           and ((.protection.required_status_checks.contexts // []) | type) == "array"
+           and ((.protection.required_status_checks.checks // []) | type) == "array"
+           and all(.protection.required_status_checks.checks[]?;
+                   (.context | type) == "string"
+                   and ((.app_id | type) == "number" or .app_id == null))
+         else true end)' "$WORK/branch.json" >/dev/null 2>&1; then
+  not_established "the answer for branch '$BASE_REF' of $REPO is malformed"
+fi
 if ! jq -c '
     (.protection.required_status_checks // {}) as $r
     | ([ $r.checks[]? | {context, app_id} ]) as $checks
@@ -132,6 +146,30 @@ if jq -e 'any(.[]; .app_id == null)' "$WORK/required.json" >/dev/null; then
   fi
 fi
 
+# Every listing must have the documented shape before it is classified: a
+# page without its array, or a run without the fields the rule keys on, would
+# otherwise read as missing evidence and could turn into PASS.
+SHAPE_JQ=$(cat <<'JQ'
+def num($k): (.[$k] | type) == "number";
+def str($k): (.[$k] | type) == "string";
+($wr | length) == 1 and ($wr[0] | type) == "array"
+and all($wr[0][]; type == "object" and (.workflow_runs | type) == "array"
+        and all(.workflow_runs[]; type == "object" and num("id") and num("workflow_id")
+                and num("check_suite_id") and str("event")))
+and all($cr[]; type == "object" and (.pages | type) == "array"
+        and all(.pages[]; type == "object" and (.check_runs | type) == "array"
+                and all(.check_runs[]; type == "object" and num("id") and str("status")
+                        and ((.check_suite.id | type) == "number")
+                        and ((.app.id | type) == "number"))))
+and ($st | length) == 1 and ($st[0] | type) == "array"
+and all($st[0][]; type == "array" and all(.[]; type == "object" and str("context") and str("state")))
+JQ
+)
+if ! jq -n -e --slurpfile wr "$WORK/workflow-runs.json" --slurpfile st "$WORK/statuses.json" \
+    --slurpfile cr "$WORK/check-runs.jsonl" "$SHAPE_JQ" >/dev/null 2>&1; then
+  not_established "a listing for $HEAD_SHA has an unexpected shape"
+fi
+
 # The rule lives in a quoted heredoc: bash 3.2 mis-parses parentheses inside
 # a single-quoted argument of $( ).
 RULE_JQ=$(cat <<'JQ'
@@ -164,7 +202,7 @@ def state: if .status == "completed" then (.conclusion // "unknown") else "pendi
           end ] as $classified
     | [ $classified[] | select(.class != "superseded") | state ] as $counted
     | (if $entry.app_id == null
-       then [ $statuses | map(select(.context == $entry.context)) | first? // empty | .state
+       then [ $statuses | map(select((.context | ascii_downcase) == ($entry.context | ascii_downcase))) | first? // empty | .state
               | if . == "pending" then "pending" else . end ]
        else [] end) as $status_states
     | ($counted + $status_states) as $all
@@ -214,9 +252,11 @@ echo "$REPO#$PR head $HEAD_SHA: required contexts under GitHub's latest-suite-pe
 jq -r "$RENDER_JQ" "$WORK/verdicts.json"
 unsatisfied=$(jq '[ .[] | select(.verdict != "PASS") ] | length' "$WORK/verdicts.json")
 if jq -e 'any(.[]; .verdict == "IGNORED")' "$WORK/verdicts.json" >/dev/null; then
-  echo "  An IGNORED context cannot clear on this head: GitHub counts only the latest check suite of each"
-  echo "  workflow, and every Checks-API run lands in the same superseded suite, so republishing does not help."
-  echo "  It clears on a new head commit whose shared suite stays current, or by an owner-authorized admin merge (#1261)."
+  echo "  IGNORED: GitHub counts only the latest check suite of each workflow and event, and every Checks-API"
+  echo "  run on this head lands in the same superseded suite, so republishing does not help."
+  echo "  The context clears only when a producer GitHub counts reports green: a job-native run in a current"
+  echo "  suite, a commit status (unpinned contexts only), a new head commit whose shared suite stays current,"
+  echo "  or an owner-authorized admin merge (#1261)."
 fi
 if [ "$unsatisfied" -eq 0 ]; then
   echo "verdict: every required context counts as green."

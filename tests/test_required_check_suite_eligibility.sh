@@ -271,6 +271,47 @@ shared_superseded malformed
 echo 'not json' >"$FX/runs.json"
 helper
 expect "a malformed answer is not established" 3 "not established:"
+# Malformed but successful answers are not established either (CodeRabbit
+# on #3069): a null branch, a page without its array, or a run without the
+# fields the rule keys on must not read as missing evidence.
+shape_case() {  # <label> <file under $FX> <json>
+  shared_superseded "shape_$(printf '%s' "$1" | tr -c 'A-Za-z0-9' _)"
+  required '[{"context":"Codex P1 unresolved threads","app_id":15368},{"context":"Label Gate","app_id":null}]'
+  printf '%s\n' "$3" >"$FX/$2"
+  helper
+  expect "$1 is not established" 3 "not established:"
+}
+shape_case "a null branch answer" branch.json 'null'
+shape_case "a protected branch without required_status_checks" branch.json '{"protected":true,"protection":{}}'
+shape_case "required checks that are not an array" branch.json '{"protected":true,"protection":{"required_status_checks":{"checks":{},"contexts":[]}}}'
+shape_case "a workflow-runs page without workflow_runs" runs.json '[{}]'
+shape_case "a workflow run without check_suite_id" runs.json '[{"total_count":1,"workflow_runs":[{"id":1,"workflow_id":1,"event":"push"}]}]'
+shape_case "a check-runs page without check_runs" checks/Codex_P1_unresolved_threads.json '[{}]'
+shape_case "a check run without its suite" checks/Codex_P1_unresolved_threads.json '[{"total_count":1,"check_runs":[{"id":1,"status":"completed","conclusion":"success","app":{"id":15368,"slug":"github-actions"}}]}]'
+shape_case "a statuses page that is not an array" statuses.json '[{}]'
+shape_case "a status without state" statuses.json '[[{"context":"Label Gate"}]]'
+# Valid empty listings stay valid.
+shared_superseded empty_listings
+runs
+echo '[{"total_count":0,"check_runs":[]}]' >"$FX/checks/Codex_P1_unresolved_threads.json"
+rm -f "$FX/checks/Label_Gate.json"
+helper
+expect "valid empty listings are evidence, not malformed" 1 "EXPECTED  Codex P1 unresolved threads" "EXPECTED  Label Gate"
+
+# GitHub treats commit-status contexts case-insensitively.
+shared_superseded status_case
+required '[{"context":"Label Gate","app_id":null}]'
+rm -f "$FX/checks/Label_Gate.json"
+echo '[[{"context":"label gate","state":"success"}]]' >"$FX/statuses.json"
+helper
+expect "a commit status matches its required context regardless of case" 0 "PASS      Label Gate"
+
+# The advice names the producers that can still clear an IGNORED context.
+shared_superseded advice
+helper
+expect "the IGNORED advice lists the counted producers" 1 \
+  "a job-native run in a current" "a commit status (unpinned contexts only)" "owner-authorized admin merge (#1261)"
+
 shared_superseded no_head
 echo '{"head":{"sha":"abc"},"base":{"ref":"main"}}' >"$FX/pr.json"
 helper
