@@ -302,7 +302,9 @@ class CanaryCriteria(Fixture):
     def test_a_green_whose_write_failed_is_not_sent_again(self):
         self.state['fail'] = [['PATCH', 'check-runs', 0, 1]]
         self.save()
-        self.publish()
+        out = self.publish()
+        self.assertIn('#1: failure: App check publisher could not evaluate', out)
+        self.assertIn('  | The first write of a clear verdict failed', out)
         status, conclusion, title = self.newest()
         self.assertEqual((status, conclusion), ('completed', 'failure'), title)
         self.assertIn('publishing the verdict failed', title)

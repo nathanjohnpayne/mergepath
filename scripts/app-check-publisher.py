@@ -270,6 +270,7 @@ class Publisher:
         return identity
 
     def close_generation(self, pull, identity, conclusion, title, summary):
+        """Complete the run. Returns the verdict that was actually written."""
         last = None
         for delay in (0, 2, 5):
             time.sleep(delay * float(os.environ.get('APP_CHECK_PUBLISHER_RETRY_SCALE', '1')))
@@ -279,7 +280,7 @@ class Publisher:
             try:
                 gh(['-X', 'PATCH', f'repos/{self.repo}/check-runs/{identity}'], body=body)
                 self.published[pull.number] = (conclusion, title)
-                return
+                return conclusion, title, summary
             except ReadError as error:
                 last = error
                 # Feedback may have arrived since the evaluation, so a green is
@@ -449,7 +450,7 @@ class Publisher:
             conclusion, title, summary = self.verdict(pull, identity, sharers)
         except Exception as error:  # noqa: BLE001 - an open generation must be closed red
             conclusion, title, summary = 'failure', TITLE_UNAVAILABLE + 'publisher error', repr(error)
-        self.close_generation(pull, identity, conclusion, title, summary)
+        conclusion, title, summary = self.close_generation(pull, identity, conclusion, title, summary)
         log(f'{self.repo}#{pull.number}: {conclusion}: {title}')
         if title.startswith(TITLE_UNAVAILABLE):
             # Indented, so nothing in it can be read as a workflow command.
