@@ -155,7 +155,7 @@ Estimated from that, not yet measured: a red PR re-evaluated on every scheduled 
 
 ## Rollback
 
-Repoint the pin first, because that restores merging at once. The old publisher is still running, so nothing else is needed.
+Repoint the pin first. Branch protection then uses the old publisher again, which is still running. That alone does not free a PR whose current head has a red App or health check; the steps after the command cover those.
 
 ```bash
 jq '{strict, checks: [.checks[] | {context, app_id}]}' required-checks-before.json | gh api -X PATCH repos/nathanjohnpayne/mergepath/branches/main/protection/required_status_checks --input -
