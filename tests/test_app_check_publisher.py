@@ -69,6 +69,9 @@ def finish(value, code=0):
 for rule in state['fail']:
     if rule[0] == method and re.search(rule[1], endpoint):
         if rule[2] > 0: rule[2] -= 1; continue
+        if len(rule) > 3:  # fail this many times, then recover
+            if rule[3] == 0: continue
+            rule[3] -= 1
         finish('HTTP 502', 1)
 app = state['tokens'].get(os.environ.get('GH_TOKEN'))
 if app is None: finish('Bad credentials (HTTP 401)', 1)
@@ -295,6 +298,25 @@ class CanaryCriteria(Fixture):
         self.assertIn('stays in progress', self.publish(expect=1))
         self.assertEqual(self.newest()[0], 'in_progress')
         self.assertEqual(self.merge_state(APP), 'PENDING')
+
+    def test_a_green_whose_write_failed_is_not_sent_again(self):
+        self.state['fail'] = [['PATCH', 'check-runs', 0, 1]]
+        self.save()
+        self.publish()
+        status, conclusion, title = self.newest()
+        self.assertEqual((status, conclusion), ('completed', 'failure'), title)
+        self.assertIn('publishing the verdict failed', title)
+        self.assertEqual(self.merge_state(APP), 'FAILING')
+        self.publish()
+        self.assertEqual(self.newest()[1], 'success')
+
+    def test_a_finding_whose_write_failed_keeps_its_own_title(self):
+        self.set(gate='1')
+        self.state['fail'] = [['PATCH', 'check-runs', 0, 1]]
+        self.save()
+        self.publish()
+        self.assertEqual(self.newest()[1], 'failure')
+        self.assertNotIn('could not evaluate', self.newest()[2])
 
 
 class Overlap(Fixture):

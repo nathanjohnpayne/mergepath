@@ -270,18 +270,23 @@ class Publisher:
         return identity
 
     def close_generation(self, pull, identity, conclusion, title, summary):
-        body = {'status': 'completed', 'conclusion': conclusion, 'completed_at': stamp(),
-                'output': {'title': one_line(title, 250),
-                           'summary': f'{summary[-60000:]}\n\n{self.provenance()}'}}
         last = None
         for delay in (0, 2, 5):
             time.sleep(delay * float(os.environ.get('APP_CHECK_PUBLISHER_RETRY_SCALE', '1')))
+            body = {'status': 'completed', 'conclusion': conclusion, 'completed_at': stamp(),
+                    'output': {'title': one_line(title, 250),
+                               'summary': f'{summary[-60000:]}\n\n{self.provenance()}'}}
             try:
                 gh(['-X', 'PATCH', f'repos/{self.repo}/check-runs/{identity}'], body=body)
                 self.published[pull.number] = (conclusion, title)
                 return
             except ReadError as error:
                 last = error
+                # Feedback may have arrived since the evaluation, so a green is
+                # never sent twice. The next pass evaluates the red again.
+                if conclusion == 'success':
+                    conclusion, title = 'failure', TITLE_UNAVAILABLE + 'publishing the verdict failed'
+                    summary += f'\n\nThe first write of a clear verdict failed ({error}).'
         raise PublishError(f'could not close check run {identity} on PR #{pull.number}; '
                            f'it stays in progress, which blocks the PR: {last}')
 

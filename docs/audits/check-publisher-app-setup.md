@@ -1,6 +1,8 @@
 # Check publisher App: owner setup, canary and rollback, 2026-12
 
-This is the owner runbook for part 1 of [#3070](https://github.com/nathanjohnpayne/mergepath/issues/3070). The design is [ADR 0003, Amendment 1](../architecture/0003-pr-review-policy-recovery-producer.md#amendment-1-a-dedicated-app-publishes-the-required-check-3070). Every step here is the owner's: no agent creates the App, the environment, a secret, a variable or a branch-protection change.
+This is the owner runbook for part 1 of [#3070](https://github.com/nathanjohnpayne/mergepath/issues/3070). The design is [ADR 0003, Amendment 1](../architecture/0003-pr-review-policy-recovery-producer.md#amendment-1-a-dedicated-app-publishes-the-required-check-3070). Every step here is the owner's: an agent creates the App, the environment, a variable or a branch-protection change only when the owner asks it to in so many words, and never handles the private key.
+
+**Status, 2026-12-30:** steps 1 to 4 are done. The App is `mergepath-check-publisher`, App ID 6474938, installed on `mergepath` alone. Step 5 waits for the pull request that adds this document to merge.
 
 The merged code does nothing until step 5. No consumer repository is touched before the canary passes and the owner says so.
 
@@ -38,7 +40,7 @@ This is a separate App from the thread-resolution one. Do not reuse that App or 
 
 ### 2. Install it on the hub only
 
-Install the App with **Only select repositories** and choose `mergepath` alone. The rest of the managed repositories are added after the canary: `matchline`, `nathanpaynedotcom`, `swipewatch`, `overridebroadway`, `friends-and-family-billing`, `fiveacross`, `tadlockpsychiatry`, `gaycruisebingo` and `device-source-of-truth`, less any the owner excludes.
+Install the App with **Only select repositories** and choose `mergepath` alone. The rest of the managed repositories are added after the canary: `matchline`, `nathanpaynedotcom`, `swipewatch`, `overridebroadway`, `friends-and-family-billing`, `fiveacross`, `tadlockpsychiatry` and `sendermark`, less any the owner excludes. These are the eight consumers in `.mergepath-sync.yml`. `gaycruisebingo` and `device-source-of-truth` are not consumers there, so adding either is a separate owner decision.
 
 ### 3. Create the environment, before anything can name it
 
