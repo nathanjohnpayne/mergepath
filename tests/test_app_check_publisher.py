@@ -122,8 +122,11 @@ if rest == '/branches/main': finish({'protected': True, 'protection': {'required
 if rest == '/actions/runs': finish({'workflow_runs': [r for r in state['workflow_runs'] if r['head_sha'] == fields['head_sha']]})
 if re.fullmatch(r'/actions/runs/\d+/jobs', rest): finish({'jobs': state['jobs']})
 if rest == '/contents/.github/review-policy.yml':
-    if state['policies']: state['policy'] = state['policies'].pop(0)
-    finish({'sha': str(len(state['policy'])), 'content': state['policy']})
+    content = state['policy']
+    if fields.get('ref', 'main') != 'main':
+        content = state['base_policies'].get(fields['ref'])
+        if content is None: finish('Not Found (HTTP 404)', 1)
+    finish({'sha': str(len(content)), 'content': content})
 sys.exit('fake gh: unhandled ' + endpoint)
 '''
 
@@ -136,6 +139,7 @@ exit "${mode%% *}"
 
 DRIVER_STUB = r'''#!/usr/bin/env bash
 cp .github/review-policy.yml "$STUB_DIR/policy-seen"
+cmp .github/review-policy.yml "$REVIEW_FEEDBACK_ACCOUNTING_CONFIG" || exit 9
 env | sort >"$STUB_DIR/driver-env"
 printf '%s\n' "$*" >"$STUB_DIR/driver-args"
 [ ! -x "$STUB_DIR/during" ] || "$STUB_DIR/during"
@@ -167,7 +171,7 @@ class Fixture(unittest.TestCase):
         self.set(relay='0 []', gate='0')
         self.state = {
             'repo': REPO, 'log': [], 'used': 0, 'remaining': 4000, 'next': 1000, 'fail': [], 'runs': [],
-            'policy': base64.b64encode(b'codex:\n  p1_gate:\n    enabled: true\n').decode(), 'policies': [],
+            'policy': base64.b64encode(b'codex:\n  p1_gate:\n    enabled: true\n').decode(), 'base_policies': {},
             'tip': REV, 'jobs': [],
             'tokens': {'app': {'id': APP, 'slug': 'check-publisher'}, 'gha': {'id': ACTIONS, 'slug': 'github-actions'},
                        'other': {'id': 7, 'slug': 'other-app'}},
@@ -214,6 +218,7 @@ class Fixture(unittest.TestCase):
         self.state['runs'].append({
             'id': self.state['next'], 'name': CONTEXT, 'head_sha': head, 'app': app, 'status': status,
             'conclusion': conclusion, 'started_at': at(minutes - 1), 'completed_at': at(minutes) if conclusion else None,
+            'external_id': f'seeded:{len(self.state["policy"])}:{REV[:12]}',
             'check_suite': {'id': 501 if token == 'gha' else 900000 + app['id']}, 'output': {'title': 'seeded'}})
         self.save()
         return self.state['next']
@@ -415,6 +420,28 @@ class Verdicts(Fixture):
         self.publish()
         self.assertEqual((self.stub / 'policy-seen').read_text(), '# the target repository\n')
 
+    def test_the_policy_is_the_target_branch_s(self):
+        release = base64.b64encode(b'# the release branch\n').decode()
+        self.state['pulls'][0]['base']['ref'] = 'release/1'
+        self.state['base_policies']['release/1'] = release
+        self.save()
+        self.verdict('success', 'no unresolved findings')
+        self.assertEqual((self.stub / 'policy-seen').read_text(), '# the release branch\n')
+        # The branch advances to a stricter policy; its name, the default
+        # policy and the hub revision all stay the same.
+        self.during("s['base_policies']['release/1'] += 'IyB4'")
+        self.state['pulls'][0]['updated_at'] = at(1)
+        self.save()
+        self.verdict('failure', 'policy changed')
+
+    def test_a_target_branch_without_a_policy_uses_the_default(self):
+        self.state['pulls'][0]['base']['ref'] = 'old'
+        self.save()
+        self.verdict('success', 'no unresolved findings')
+        self.state['fail'] = [['GET', 'contents', 0]]  # unreadable is not absent
+        self.save()
+        self.verdict('failure', 'GitHub API read failed')
+
     def test_gate_scripts_get_no_hub_credential(self):
         self.publish(GITHUB_TOKEN='hub-token')
         seen = (self.stub / 'driver-env').read_text()
@@ -424,13 +451,40 @@ class Verdicts(Fixture):
 
 
 class Pass(Fixture):
-    def test_unreadable_policy_or_listing_fails_the_pass(self):
-        for path in ('contents', '/pulls$'):
-            with self.subTest(path):
-                self.state['fail'] = [['GET', path, 0]]
+    def test_an_unreadable_listing_fails_the_pass(self):
+        self.state['fail'] = [['GET', '/pulls$', 0]]
+        self.save()
+        self.assertIn('::error::App check publisher: could not start a pass', self.publish(expect=1))
+        self.assertEqual(self.app_runs(), [])
+
+    def test_an_unreadable_policy_replaces_an_old_green_with_a_named_red(self):
+        self.seed('app', 'success', -5)
+        self.state['fail'] = [['GET', 'contents', 0]]
+        self.save()
+        self.publish()
+        self.assertEqual(self.newest()[1], 'failure')
+        self.assertIn('GitHub API read failed', self.newest()[2])
+
+    def test_a_green_is_not_reused_across_a_policy_or_code_change(self):
+        original = json.loads(json.dumps(self.state))
+        for name in ('policy', 'code'):
+            with self.subTest(name):
+                self.state = json.loads(json.dumps(original))
                 self.save()
-                self.assertIn('::error::App check publisher: could not start a pass', self.publish(expect=1))
-                self.assertEqual(self.app_runs(), [])
+                self.set(gate='0')
+                self.publish()
+                self.publish()
+                self.assertEqual([r['conclusion'] for r in self.app_runs()], ['success'])
+                self.set(gate='1')
+                extra = {}
+                if name == 'policy':
+                    self.state['policy'] += 'IyB4'
+                else:
+                    self.state['tip'] = 'd' * 40
+                    extra['PUBLISHER_REVISION'] = 'd' * 40
+                self.save()
+                self.assertIn('due (changed inputs)', self.publish(**extra))
+                self.assertEqual(self.newest()[1], 'failure')
 
     def test_wrong_app_token_fails_and_leaves_no_green(self):
         self.assertIn('was created by app 7', self.publish(expect=1, GH_TOKEN='other'))
@@ -551,6 +605,28 @@ class ClearanceGate(Fixture):
         self.assertEqual(rc, 1, out)
         self.assertIn('BLOCKED — App check publisher unavailable (not a review finding)', out)
 
+    def test_known_gap_an_expired_green_can_still_merge(self):
+        """#3073: why the App must not be pinned yet. The gate refuses the old
+        green, but its red joins a superseded suite and an older native green
+        still counts. Replace this test with the fix."""
+        self.supersede()
+        self.seed('app', 'success', -91)
+        self.assertEqual(self.gate()[0], 1)
+        name = 'Merge clearance gate'
+        self.seed('gha', 'failure', -1)
+        self.state['runs'][-1]['name'] = name
+        self.state['workflow_runs'].append({
+            **self.state['workflow_runs'][0], 'id': 13, 'workflow_id': 6, 'check_suite_id': 503, 'name': 'Merge Clearance Gate'})
+        self.seed('gha', 'success', -100)
+        self.state['runs'][-1].update(name=name, check_suite={'id': 503})
+        self.state['checks'] = [{'context': CONTEXT, 'app_id': APP}, {'context': name, 'app_id': ACTIONS}]
+        self.save()
+        done = subprocess.run(['bash', str(ROOT / 'scripts/required-check-suite-eligibility.sh'), REPO, '1'],
+                              env=self.env(), text=True, capture_output=True)
+        self.assertRegex(done.stdout, rf'PASS +{CONTEXT}')
+        self.assertRegex(done.stdout, rf'PASS +{name}')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
     def test_states_that_do_not_block_here(self):
         original = json.loads(json.dumps(self.state))
         for word, seed in (('fresh', ('app', 'success', -89)), ('red', ('app', 'failure', -200)),
@@ -592,6 +668,7 @@ class ClearanceGate(Fixture):
         self.seed('app', 'success', -31)
         for policy in (f'    "publisher_app_id": {APP}\n    "publisher_verdict_max_age_minutes": 30\n',
                        f"    'publisher_app_id': '{APP}'\n    publisher_verdict_max_age_minutes: 30\n",
+                       f'    "publisher\\u005fapp_id": {APP}\n    publisher_verdict_max_age_minutes: 30\n',
                        f'  "other": {{}}\n  p1_gate: {{publisher_app_id: {APP}, publisher_verdict_max_age_minutes: 30}}\n'):
             with self.subTest(policy):
                 rc, out = self.gate(policy)
@@ -668,6 +745,12 @@ class Workflow(unittest.TestCase):
         self.flow = yaml.safe_load(self.text)
         self.on = self.flow.get('on', self.flow.get(True))
         self.jobs = self.flow['jobs']
+
+    def test_the_pin_switch_waits_for_the_outage_fix(self):
+        """Remove this in the change that solves #3073, not before."""
+        policy = yaml.safe_load((ROOT / '.github/review-policy.yml').read_text())
+        self.assertNotIn('publisher_app_id', policy['codex']['p1_gate'],
+                         'solve #3073 before pinning the context to the App')
 
     def test_no_trigger_can_run_another_ref(self):
         self.assertEqual(set(self.on), {'schedule', 'repository_dispatch', 'workflow_run'})

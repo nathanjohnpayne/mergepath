@@ -111,7 +111,9 @@ scripts/required-check-suite-eligibility.sh nathanjohnpayne/mergepath <pr>
 
 ### Switching the pin
 
-Only after Part A. First, an agent prepares and the owner merges one hub PR that:
+Only after Part A, and only after [#3073](https://github.com/nathanjohnpayne/mergepath/issues/3073) is solved. Until then an App green that outlives a publisher outage can still satisfy branch protection, and a test fails any PR that sets the policy key below.
+
+First, an agent prepares and the owner merges one hub PR that:
 
 - sets `codex.p1_gate.publisher_app_id` (and, if wanted, `publisher_verdict_max_age_minutes`, default 90) in `.github/review-policy.yml`, which turns on the outage block in `scripts/merge-clearance-gate.sh`;
 - teaches `scripts/audit-branch-protection.sh` and `scripts/lib/merge-queue-protection.sh` the App ID for this one context. Both accept only 15368 today and would report the new pin as drift.
@@ -151,7 +153,7 @@ An installation token has 5,000 REST requests an hour, shared by every repositor
 
 Measured on 2026-12-30, by running the publisher against live PRs in three repositories with its check-run writes replaced by a stub: 27 to 34 `gh` calls to evaluate one PR on its first pass. An idle pass costs two requests plus one for each open PR.
 
-Estimated from that, not yet measured: a red PR re-evaluated on every scheduled pass costs about 180 an hour, and a quiet green one about 60. In the week before, PR activity would have triggered at most 21 to 34 publisher runs in any one hour in the busiest repositories, or about 1,000 requests an hour each at the peak. The canary replaces these estimates with measurements before a second repository is added. Below 400 remaining requests, the publisher stops evaluating and publishes a red that names the budget.
+Estimated from that, not yet measured: a red PR re-evaluated on every scheduled pass costs about 180 an hour, and a quiet green one about 60. Each merge to the hub's `main`, and each change to a repository's review policy, also re-evaluates every open PR it governs once, at about 30 requests each. In the week before, PR activity would have triggered at most 21 to 34 publisher runs in any one hour in the busiest repositories, or about 1,000 requests an hour each at the peak. The canary replaces these estimates with measurements before a second repository is added. Below 400 remaining requests, the publisher stops evaluating and publishes a red that names the budget.
 
 ## Rollback
 
@@ -165,12 +167,13 @@ gh api repos/nathanjohnpayne/mergepath/branches/main/protection/required_status_
 
 Branch protection now uses the old publisher, but a PR whose current head has a red App or health check is not free yet. Set `APP_CHECK_PUBLISHER_ENABLED` to `false`, and revert the pin PR if it was merged. The variable stops new runs, not one that has already started, so wait until no **App Check Publisher** run is queued or in progress, or cancel it. No later pass runs after that, so a red App check or a red "App check publisher" health check stays on any head that has one. It no longer blocks the merge on GitHub, but the PR reads `UNSTABLE` and `gh-pr-guard.sh` refuses it. Give each such PR a new head, for example with **Update branch**, and let the old publisher evaluate that head. The rollback is complete when no open PR has a red from the App or the health check on its current head.
 
-If you turn the publisher off while the pin still names the App, no health check is posted either: new heads read "Expected", and old greens are refused only once they pass the age limit.
+If you turn the publisher off while the pin still names the App, no health check is posted either: new heads read "Expected", and old greens are reported only once they pass the age limit.
 
 If the key may have leaked, delete it in the App's settings first, which stops new tokens at once. Tokens already issued last up to an hour. Then store a new key as in step 4.
 
 ## Known limits
 
+- The refusal of an old App green can land in a superseded check suite and not count ([#3073](https://github.com/nathanjohnpayne/mergepath/issues/3073)). This is why the pin must wait.
 - An outage takes time to show. A finding that arrives while the publisher is down can sit behind an App green for up to the age limit.
 - The "App check publisher" health check covers hub PRs only, because the hub's own token cannot write to a consumer. A consumer gets the merge-clearance gate's reason for an old green, and a missing check for a new head.
 - Whoever holds the key can publish a check on every installed repository. The main-only environment, the single step that reads it and the short-lived tokens limit that. They do not remove it.

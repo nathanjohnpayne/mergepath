@@ -1025,8 +1025,12 @@ fi
 # Once a repository pins "Codex P1 unresolved threads" to the check-publisher
 # App, only that App can write the context. If the App stops publishing, its
 # last green keeps satisfying branch protection while nothing re-evaluates it.
-# This gate runs under another identity, so it is what refuses that verdict,
-# with a reason that cannot be mistaken for a review finding.
+# This gate runs under another identity, so it can report that verdict as
+# expired, with a reason that cannot be mistaken for a review finding.
+#
+# Reporting is not yet enforcing (#3073): the red a GITHUB_TOKEN writer posts
+# from this verdict can join a superseded suite and not count. The App must not
+# be pinned until that is solved; tests/test_app_check_publisher.py refuses it.
 #
 # Inert until the policy names the App (codex.p1_gate.publisher_app_id), which
 # the owner sets in the change that switches the pin. A missing or incomplete
@@ -1034,9 +1038,9 @@ fi
 # outlive the first verdict. An unreadable answer is never a pass.
 if [ "$DERIVE_ONLY" != "true" ] && [ "$PHASE_4_DERIVE_ONLY" != "true" ] && [ "$RATE_LIMIT_PROTECTION_ONLY" != "true" ]; then
   # Parsed, not matched by line: a quoted key or a flow mapping must not read as
-  # "no App". A policy that never mentions the key is not parsed at all.
+  # "no App", however it is spelled.
   PUBLISHER_APP_ID=""
-  if [ -f "$POLICY_CONFIG" ] && grep -q publisher_app_id "$POLICY_CONFIG"; then
+  if [ -f "$POLICY_CONFIG" ]; then
     PUBLISHER_POLICY=$(policy_yaml_to_json "$POLICY_CONFIG") && [ -n "$PUBLISHER_POLICY" ] \
       || die 2 "$POLICY_CONFIG could not be parsed; codex.p1_gate.publisher_app_id is unknown"
     PUBLISHER_APP_ID=$(policy_json_field "$PUBLISHER_POLICY" codex.p1_gate.publisher_app_id int) \
