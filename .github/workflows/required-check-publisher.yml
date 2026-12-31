@@ -883,6 +883,9 @@ jobs:
             DUE_REASON=""
             DUE_PAGES=0
             case "$updated" in ''|null) return 0 ;; esac
+            # Only this lineage's own app is proof (#3070): the App publisher
+            # posts the same context name on the same head, and its green says
+            # nothing about the run this publisher has to keep current.
             # --jq runs once per fetched page, so the `__page__` line it
             # emits counts the HTTP requests this read cost: a head with
             # more than 100 check runs costs one per page (Codex P2 on
@@ -890,7 +893,7 @@ jobs:
             DUE_PAGES=1
             rows=$(gh api --paginate -X GET "repos/$REPO/commits/$hd/check-runs" \
                 -f filter=all -f per_page=100 \
-                --jq '"__page__", (.check_runs[] | select(((.details_url // "") | test("/actions/runs/")) | not) | [.name, (.id | tostring), .status, (.conclusion // "-"), (.completed_at // "-"), (.output.title // "-")] | @tsv)') \
+                --jq '"__page__", (.check_runs[] | select((.app.slug // "") == "github-actions" and (((.details_url // "") | test("/actions/runs/")) | not)) | [.name, (.id | tostring), .status, (.conclusion // "-"), (.completed_at // "-"), (.output.title // "-")] | @tsv)') \
               || read_rc=$?
             DUE_PAGES=$(grep -c '^__page__$' <<<"$rows" || true)
             if [ "$read_rc" -ne 0 ]; then

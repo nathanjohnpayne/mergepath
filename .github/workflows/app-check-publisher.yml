@@ -1,0 +1,176 @@
+name: App Check Publisher
+
+# Hub-only (#3070, part 1): publishes "Codex P1 unresolved threads" as a
+# dedicated least-privilege GitHub App, so the check run lives in that App's
+# own check suite. A run created with GITHUB_TOKEN joins an existing Actions
+# suite on the head and stops counting when that suite's workflow runs again
+# (#1261). Design: docs/architecture/0003-pr-review-policy-recovery-producer.md,
+# Amendment 1. Owner setup, canary and rollback:
+# docs/audits/check-publisher-app-setup.md.
+#
+# INERT until the repository variable APP_CHECK_PUBLISHER_ENABLED is `true`.
+# The gate is on the job, before `environment:` is read, because GitHub creates
+# a missing environment, unprotected, for the first job that names it. The
+# owner therefore creates the environment first and sets the variable last.
+#
+# Who can reach the key. Only the `publish` job names the environment, it runs
+# only for `schedule` and `repository_dispatch`, and both always execute the
+# default branch's copy of this file. `workflow_run`, which a Dependabot or fork
+# run can start, reaches only the key-less `nudge` job. There is deliberately NO
+# workflow_dispatch: it would run a selected ref's copy.
+
+on:
+  schedule:
+    - cron: "7,17,27,37,47,57 * * * *"
+  repository_dispatch:
+    types: [app-check-publish]
+  workflow_run:
+    workflows: ["Merge Clearance Gate", "Codex Feedback Archive Relay"]
+    types: [requested, completed]
+
+permissions:
+  contents: read
+
+jobs:
+  # Turns a PR event into an immediate pass. It carries no verdict: the payload
+  # only names a head to evaluate first, and the publisher re-reads everything.
+  nudge:
+    name: nudge
+    if: >-
+      vars.APP_CHECK_PUBLISHER_ENABLED == 'true' &&
+      github.event_name == 'workflow_run' &&
+      ((github.event.workflow_run.name == 'Merge Clearance Gate' &&
+        github.event.action == 'requested' &&
+        github.event.workflow_run.event != 'schedule' &&
+        github.event.workflow_run.event != 'issue_comment') ||
+       (github.event.workflow_run.name == 'Codex Feedback Archive Relay' &&
+        github.event.action == 'completed'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Dispatch a publisher pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          # Best effort: the schedule covers a nudge that is not delivered.
+          jq -n --arg repo "$REPO" --arg head "$HEAD_SHA" \
+              '{event_type: "app-check-publish", client_payload: {repo: $repo, head: $head}}' \
+            | gh api -X POST "repos/$REPO/dispatches" --input - \
+            || echo "::warning::Could not dispatch a publisher pass; the next scheduled pass covers this head."
+
+  publish:
+    name: publish (${{ matrix.repo }})
+    if: >-
+      vars.APP_CHECK_PUBLISHER_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'repository_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: check-publisher
+      deployment: false
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        # The canary covers the hub alone. Adding a repository needs the App
+        # installed there and the owner's go-ahead (#3070).
+        include:
+          - owner: nathanjohnpayne
+            name: mergepath
+            repo: nathanjohnpayne/mergepath
+    # One writer per repository. A pending pass that a newer one replaces loses
+    # nothing: every pass evaluates every due PR.
+    concurrency:
+      group: app-check-publisher-${{ matrix.repo }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      # Reads whether the key exists, never the key itself.
+      - name: Check the publisher credential is configured
+        env:
+          HAS_KEY: ${{ secrets.CHECK_PUBLISHER_PRIVATE_KEY != '' }}
+          CLIENT_ID: ${{ vars.CHECK_PUBLISHER_CLIENT_ID }}
+          APP_ID: ${{ vars.CHECK_PUBLISHER_APP_ID }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ "$HAS_KEY" = true ] || missing="$missing CHECK_PUBLISHER_PRIVATE_KEY(environment secret)"
+          [ -n "$CLIENT_ID" ] || missing="$missing CHECK_PUBLISHER_CLIENT_ID(variable)"
+          [[ "$APP_ID" =~ ^[1-9][0-9]*$ ]] || missing="$missing CHECK_PUBLISHER_APP_ID(variable)"
+          if [ -n "$missing" ]; then
+            echo "::error::App check publisher credentials are missing or malformed:$missing. See docs/audits/check-publisher-app-setup.md."
+            exit 1
+          fi
+
+      - name: Checkout the trusted hub revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      # The only step that reads the key. The token covers one repository, is
+      # narrowed to the listed permissions, and is revoked when the job ends.
+      - name: Mint an installation token for one repository
+        id: mint
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e  # v3.5.0
+        with:
+          client-id: ${{ vars.CHECK_PUBLISHER_CLIENT_ID }}
+          private-key: ${{ secrets.CHECK_PUBLISHER_PRIVATE_KEY }}
+          owner: ${{ matrix.owner }}
+          repositories: ${{ matrix.name }}
+          permission-checks: write
+          permission-actions: read
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+          permission-security-events: read
+
+      - name: Publish due verdicts
+        env:
+          GH_TOKEN: ${{ steps.mint.outputs.token }}
+          HUB_READ_TOKEN: ${{ github.token }}
+          CHECK_PUBLISHER_APP_ID: ${{ vars.CHECK_PUBLISHER_APP_ID }}
+          TARGET_REPO: ${{ matrix.repo }}
+          HUB_REPO: ${{ github.repository }}
+          PUBLISHER_REVISION: ${{ github.workflow_sha }}
+          PASS_EVENT: ${{ github.event_name }}
+          NUDGE_REPO: ${{ github.event.client_payload.repo }}
+          NUDGE_HEAD: ${{ github.event.client_payload.head }}
+        run: python3 scripts/app-check-publisher.py publish
+
+  # When the App cannot write, nobody can write its context: only the creating
+  # App may. This names the reason on the hub's PRs, in a check of its own that
+  # nothing requires, with the hub's GITHUB_TOKEN.
+  health:
+    name: health
+    needs: publish
+    if: >-
+      always() && vars.APP_CHECK_PUBLISHER_ENABLED == 'true' &&
+      (github.event_name == 'schedule' || github.event_name == 'repository_dispatch') &&
+      (needs.publish.result != 'success' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout the trusted hub revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Record publisher health
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUB_REPO: ${{ github.repository }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: python3 scripts/app-check-publisher.py health

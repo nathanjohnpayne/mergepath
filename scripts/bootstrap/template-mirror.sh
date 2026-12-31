@@ -137,6 +137,12 @@ BOOTSTRAP_MIRROR_EXCLUDES=(
   'tests/test_sync_audit_json.sh'
   'specs/sync_audit_json.md'
   '.github/workflows/weekly-drift-audit.yml'
+  # App check publisher (#3070): the hub evaluates every repository with a key
+  # only the hub holds, so its workflow, code, suite and runbook stay here.
+  '.github/workflows/app-check-publisher.yml'
+  'scripts/app-check-publisher.py'
+  'tests/test_app_check_publisher.py'
+  'docs/audits/check-publisher-app-setup.md'
   # Project-doc-sync surface. The docs/manifest landed in #509:
   # .mergepath-project-docs.yml carries a `path_hint: .` that would resolve a
   # bootstrapped consumer AS the mergepath owner (so project-doc-sync could

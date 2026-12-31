@@ -333,6 +333,12 @@ EOF
 echo "sync engine" >"$FAKE_MP/scripts/sync-to-downstream.sh"
 echo "sync engine test" >"$FAKE_MP/tests/test_sync_to_downstream.sh"
 echo "name: weekly-drift-audit" >"$FAKE_MP/.github/workflows/weekly-drift-audit.yml"
+# App check publisher (#3070): hub-only workflow, publisher, suite and runbook.
+echo "name: app-check-publisher" >"$FAKE_MP/.github/workflows/app-check-publisher.yml"
+echo "app publisher" >"$FAKE_MP/scripts/app-check-publisher.py"
+echo "app publisher test" >"$FAKE_MP/tests/test_app_check_publisher.py"
+mkdir -p "$FAKE_MP/docs/audits"
+echo "app publisher runbook" >"$FAKE_MP/docs/audits/check-publisher-app-setup.md"
 # Project-doc orchestrator surface (docs/manifest from #509 + engine + test).
 echo "version: 1" >"$FAKE_MP/.mergepath-project-docs.yml"
 mkdir -p "$FAKE_MP/docs/projects/mergepath/prds"
@@ -491,6 +497,10 @@ for excluded in \
   'tests/test_sync_audit_json.sh' \
   'specs/sync_audit_json.md' \
   '.github/workflows/weekly-drift-audit.yml' \
+  '.github/workflows/app-check-publisher.yml' \
+  'scripts/app-check-publisher.py' \
+  'tests/test_app_check_publisher.py' \
+  'docs/audits/check-publisher-app-setup.md' \
   '.mergepath-project-docs.yml' \
   'docs/projects' \
   'scripts/project-doc-sync.sh' \

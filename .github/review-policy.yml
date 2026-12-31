@@ -825,6 +825,12 @@ codex:
   # knob flips it to enforced.
   p1_gate:
     enabled: true
+    # Set these in the change that pins the context to the check-publisher App
+    # (#3070), never before. While publisher_app_id is absent they do nothing.
+    # With it, the merge-clearance gate refuses an App green older than the
+    # limit, because then nothing is re-evaluating it (publisher outage).
+    # publisher_app_id: <App ID>
+    # publisher_verdict_max_age_minutes: 90
 
   # External-review merge-clearance gate (nathanjohnpayne/mergepath#428).
   #

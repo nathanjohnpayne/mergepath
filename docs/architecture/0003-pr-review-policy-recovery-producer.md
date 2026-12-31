@@ -4,6 +4,8 @@
 
 Accepted for [#931](https://github.com/nathanjohnpayne/mergepath/issues/931). Supersedes the design implemented in [#1240](https://github.com/nathanjohnpayne/mergepath/pull/1240), which is closed unmerged.
 
+[Amendment 1](#amendment-1-a-dedicated-app-publishes-the-required-check-3070) (#3070) changes which identity publishes one context and where the publisher runs. The decision about `Self-Review Required` and `Label Gate` is unchanged.
+
 Recorded as an ADR rather than as a spec because its useful content is a rejection. `scripts/pr-review-policy-nudge.sh` needs almost no specification: it edits a PR body and publishes nothing. What a later reader needs is the reason it is that small, and the bill that comes with the obvious alternative. Without this record the next person to look at #931 reads its suggested fix, sees that the repository already solved the same problem three times with a scheduled sweep, and re-proposes the architecture that was measured and rejected here.
 
 ## Date
@@ -105,3 +107,45 @@ C is deferred, not rejected, and it is already the plan's own next-but-one step:
 That sequence is blocked on propagation rather than on implementation. #979 measured it on 2026-08-13: `required-check-publisher.yml` present on the hub and absent from all nine consumers then surveyed, whose `merge-clearance-gate.yml` copies are byte-identical to one another—one frozen pre-#843 snapshot rather than a wave caught mid-flight. Flipping branch protection onto the publisher, or removing the native producers, would point required contexts at a producer nine repositories do not have; PR 4 in particular would leave a required context with no producer at all and no partial degradation to warn anyone. Consolidating #931's two contexts into a publisher in that state would couple this issue's fix to a fleet wave.
 
 The nudge is compatible with C and is not a step away from it: it adds no producer for C to absorb, and when PR 5 lands the nudge is either still useful as a manual re-evaluation or deleted outright.
+
+## Amendment 1: a dedicated App publishes the required check (#3070)
+
+**Status:** proposed on 2026-12-30. The owner settled the direction on [#3070](https://github.com/nathanjohnpayne/mergepath/issues/3070#issuecomment-8210274163). This wording takes effect when the owner merges it.
+
+### What forced it
+
+A check run created with `GITHUB_TOKEN` joins a GitHub Actions check suite that is already on the head. Required checks count only the newest suite of each workflow and event, so when that suite's workflow runs again, every check run in it stops counting ([#1261](https://github.com/nathanjohnpayne/mergepath/issues/1261)). Publishing again does not help, because the new run joins the same suite. On a Dependabot head, "Codex P1 unresolved threads" has no other producer, and the PR stays at "Expected" for the life of that head.
+
+A check run created by another GitHub App goes into that App's own suite. No workflow run belongs to that suite, so none can supersede it.
+
+### Decision
+
+1. **One publisher, a different identity.** "Codex P1 unresolved threads" is published by a dedicated GitHub App with Checks write, and Actions, Contents, Issues, Pull requests, Code scanning alerts and Metadata read. It is not the thread-resolution App. It is installed only on managed repositories.
+2. **The publisher runs in the hub.** `.github/workflows/app-check-publisher.yml` in `mergepath` evaluates each managed repository. The private key exists only in the hub, in the `check-publisher` environment, which admits only `main`. Only jobs started by `schedule` or `repository_dispatch` can reach it, and one step reads it. Each job mints a token for one repository, which is revoked when the job ends. No consumer and no Dependabot-triggered run ever holds the key or a token from it.
+3. **Hub code, consumer policy.** The gate scripts come from the hub's `main`. The review policy comes from the evaluated repository's own default branch, read again just before a green is published.
+4. **A verdict is green only on proof.** Unreadable input, a moved head, a changed policy, a second PR on the same head, a pending or changed archive relay, and a nearly spent rate limit all publish a red. A red caused by the publisher or by GitHub is titled "App check publisher could not evaluate (not a review finding)", so nobody reads it as a finding.
+5. **An outage blocks, and says so.** Only the App can write the context, so nothing else can publish a red in its place. A new head has no App verdict and stays blocked, and on the hub a separate red check, "App check publisher", names the step that failed. An App green that nobody refreshes is refused by "Merge clearance gate", which runs under another identity, once it is older than `codex.p1_gate.publisher_verdict_max_age_minutes` (90 by default).
+6. **The pin names the App.** Branch protection must require this context from the App's ID. Without a pin, GitHub counts both publishers, and either one's red blocks. While both run, each reads only its own runs as evidence.
+7. **The old producer goes last.** The `GITHUB_TOKEN` publisher keeps this context until the App pin is verified on live PRs. It keeps "Merge clearance gate" and "CodeRabbit unresolved blocking findings" until a later decision.
+
+### What does not change
+
+- The single-publisher model. Each repository has one owner of this context's verdict, and one job at a time writes it. The overlap in point 7 is a migration step with a fixed end, not a second ownership model.
+- Option C stays deferred. `Self-Review Required` and `Label Gate` are not folded into this publisher, and the nudge stays as it is.
+- Commit statuses remain a fallback only, because they lose the check output that explains a block.
+
+### Relationship to ADR 0004
+
+[ADR 0004](0004-trusted-privileged-jobs.md) makes Octo STS the primary design for the CI app and does not approve a stored key there. This App is a different one, and the owner approved a stored key for it on #3070. It follows ADR 0004's execution rules in every other way: a main-only environment, a trusted checkout at `github.workflow_sha`, pinned actions, an explicit repository and permission list, and one authority credential per job. Nothing here approves a stored key for the CI app.
+
+### Decided separately: how the hub learns of a change
+
+**Proposed: poll, and add a ping only if the canary shows that polling is too slow.** Every pass evaluates every due PR, on a schedule of 10 minutes. On the hub, PR activity also starts a pass, because the hub can dispatch to itself with its own `GITHUB_TOKEN`. A consumer cannot do that: a `repository_dispatch` to the hub needs a credential with Contents write on the hub, stored in every consumer. That is a wider grant than the one this amendment is careful to keep out of consumers. If a ping is added later, it only names a PR to look at first. It never carries a verdict, and the hub reads every input again.
+
+### Residual risks
+
+- **The outage window.** A finding that arrives after the publisher stops can sit behind an App green until the age limit. A shorter limit narrows this but risks false blocks, because GitHub delays schedules: the hub's 30-minute schedules ran 19 to 39 minutes apart over the 60 runs before 2026-12-30.
+- **One shared budget.** All managed repositories share one installation's 5,000 requests an hour. The publisher measures its use on every pass, and the canary's numbers decide whether the fleet fits.
+- **A wider blast radius.** One key can publish on every installed repository, and a bug in the hub's `main` reaches all of them. The `GITHUB_TOKEN` model had neither property.
+
+Setup, canary criteria and rollback are in [`docs/audits/check-publisher-app-setup.md`](../audits/check-publisher-app-setup.md).

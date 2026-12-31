@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# check_app_check_publisher
+#
+# Hub-only (#3070): the App check publisher, its workflow, the canary criteria
+# and the merge-clearance gate's outage block. Runs
+# tests/test_app_check_publisher.py. The workflow, the publisher and the suite
+# never propagate, so a consumer skips; this wrapper travels in the CI kit.
+#
+# Usage: check_app_check_publisher
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+
+# Marker FIRST: bootstrap residue never changes the consumer verdict.
+if [ ! -f scripts/sync-to-downstream.sh ]; then
+  echo "check_app_check_publisher: SKIP (consumer checkout; the App check publisher is hub-only)"
+  exit 0
+fi
+
+for subject in .github/workflows/app-check-publisher.yml scripts/app-check-publisher.py \
+  scripts/merge-clearance-gate.sh scripts/required-check-suite-eligibility.sh \
+  tests/test_app_check_publisher.py; do
+  [ -f "$subject" ] || { echo "check_app_check_publisher: FAIL (missing $subject)" >&2; exit 1; }
+done
+if ! python3 tests/test_app_check_publisher.py; then
+  echo "check_app_check_publisher: FAIL" >&2
+  exit 1
+fi
+echo "check_app_check_publisher: PASS"
