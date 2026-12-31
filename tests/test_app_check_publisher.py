@@ -10,13 +10,15 @@ publisher drives are stubs (they have their own suites); the publisher, the
 eligibility script and merge-clearance-gate.sh are the real ones.
 """
 
-import base64
 import datetime as dt
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +34,8 @@ CONTEXT = 'Codex P1 unresolved threads'
 REPO = 'acme/hub'
 APP, ACTIONS = 424242, 15368
 HEAD, HEAD2, REV = 'a' * 40, 'b' * 40, 'c' * 40
+MAIN, NEXT, RELEASE = 'e' * 40, 'f' * 40, '1' * 40  # tips of target branches
+POLICY = 'codex:\n  p1_gate:\n    enabled: true\n'
 
 FAKE_GH = r'''#!/usr/bin/env python3
 import fcntl, json, os, re, subprocess, sys
@@ -48,6 +52,7 @@ while argv:
     elif a in ('-f', '-F'):
         k, _, v = argv.pop(0).partition('='); fields[k] = v
     elif a == '--jq': jq = argv.pop(0)
+    elif a == '-H': assert argv.pop(0) == 'Accept: application/vnd.github.raw'
     elif a == '--input': argv.pop(0); body = json.load(sys.stdin)
     elif a == '--slurp': slurp = True
     elif a == '--paginate': pass
@@ -122,11 +127,17 @@ if rest == '/branches/main': finish({'protected': True, 'protection': {'required
 if rest == '/actions/runs': finish({'workflow_runs': [r for r in state['workflow_runs'] if r['head_sha'] == fields['head_sha']]})
 if re.fullmatch(r'/actions/runs/\d+/jobs', rest): finish({'jobs': state['jobs']})
 if rest == '/contents/.github/review-policy.yml':
-    content = state['policy']
-    if fields.get('ref', 'main') != 'main':
-        content = state['base_policies'].get(fields['ref'])
-        if content is None: finish('Not Found (HTTP 404)', 1)
-    finish({'sha': str(len(content)), 'content': content})
+    # GitHub answers 404 for an unknown ref and for a commit without the file.
+    ref = state['branches'].get(fields['ref'], fields['ref'])
+    if ref not in state['policies']: finish('No commit found for the ref ' + ref + ' (HTTP 404)', 1)
+    if state['policies'][ref] is None: finish('Not Found (HTTP 404)', 1)
+    json.dump(state, open(path, 'w')); print(state['policies'][ref]); sys.exit(0)
+m = re.fullmatch(r'/git/ref/heads/(.+)', rest)
+if m:
+    if m[1] not in state['branches']: finish('Not Found (HTTP 404)', 1)
+    finish({'ref': 'refs/heads/' + m[1], 'object': {'type': 'commit', 'sha': state['branches'][m[1]]}})
+m = re.fullmatch(r'/commits/([0-9a-f]{40})', rest)
+if m: finish({'sha': m[1]}) if m[1] in state['policies'] else finish('No commit found for SHA (HTTP 422)', 1)
 sys.exit('fake gh: unhandled ' + endpoint)
 '''
 
@@ -165,13 +176,15 @@ class Fixture(unittest.TestCase):
         hub = self.tmp / 'hub/scripts'
         (hub / 'workflow').mkdir(parents=True)
         shutil.copy(ROOT / 'scripts/app-check-publisher.py', hub)
+        shutil.copy(ROOT / 'scripts/workflow/resolve_base_policy.sh', hub / 'workflow')
         self.script(hub / 'workflow/codex-p1-relay-pending.sh', RELAY_STUB)
         self.script(hub / 'workflow/codex-p1-snapshot-retry.py', DRIVER_STUB)
         self.publisher = hub / 'app-check-publisher.py'
         self.set(relay='0 []', gate='0')
         self.state = {
             'repo': REPO, 'log': [], 'used': 0, 'remaining': 4000, 'next': 1000, 'fail': [], 'runs': [],
-            'policy': base64.b64encode(b'codex:\n  p1_gate:\n    enabled: true\n').decode(), 'base_policies': {},
+            # A branch tip, and the policy in each commit (None: the file is absent).
+            'branches': {'main': MAIN}, 'policies': {MAIN: POLICY},
             'tip': REV, 'jobs': [],
             'tokens': {'app': {'id': APP, 'slug': 'check-publisher'}, 'gha': {'id': ACTIONS, 'slug': 'github-actions'},
                        'other': {'id': 7, 'slug': 'other-app'}},
@@ -193,6 +206,14 @@ class Fixture(unittest.TestCase):
     def set(self, **files):
         for name, text in files.items():
             (self.stub / name).write_text(text)
+
+    def advance(self, branch, policy=POLICY + '# stricter\n'):
+        """Code that moves a branch to a new commit. PRs keep their old base.sha."""
+        return f"s['branches'][{branch!r}] = {NEXT!r}; s['policies'][{NEXT!r}] = {policy!r}"
+
+    def during(self, code):
+        self.script(self.stub / 'during', '#!/usr/bin/env python3\nimport json, os\n'
+                    "p = os.environ['FAKE_STATE']\ns = json.load(open(p))\n" + code + "\njson.dump(s, open(p, 'w'))\n")
 
     def pull(self, number, head, updated=-30):
         return {'number': number, 'updated_at': at(updated), 'created_at': at(-600), 'draft': False, 'state': 'open',
@@ -218,7 +239,7 @@ class Fixture(unittest.TestCase):
         self.state['runs'].append({
             'id': self.state['next'], 'name': CONTEXT, 'head_sha': head, 'app': app, 'status': status,
             'conclusion': conclusion, 'started_at': at(minutes - 1), 'completed_at': at(minutes) if conclusion else None,
-            'external_id': f'seeded:{len(self.state["policy"])}:{REV[:12]}',
+            'external_id': f'seeded:{hashlib.sha256((POLICY.rstrip() + chr(10)).encode()).hexdigest()[:12]}:{REV[:12]}',
             'check_suite': {'id': 501 if token == 'gha' else 900000 + app['id']}, 'output': {'title': 'seeded'}})
         self.save()
         return self.state['next']
@@ -392,17 +413,14 @@ class Verdicts(Fixture):
         self.save()
         self.verdict('failure', 'GitHub API read failed')
 
-    def during(self, code):
-        self.script(self.stub / 'during', '#!/usr/bin/env python3\nimport json, os\n'
-                    "p = os.environ['FAKE_STATE']\ns = json.load(open(p))\n" + code + "\njson.dump(s, open(p, 'w'))\n")
-
     def test_moved_inputs_refuse_a_green(self):
         original = json.loads(json.dumps(self.state))
         for code, fragment in ((f"s['pulls'][0]['head']['sha'] = '{HEAD2}'", 'the head moved'),
                                ("s['pulls'] = []", 'the head moved'),
                                ("s['pulls'].append({**s['pulls'][0], 'number': 2})", 'second PR'),
                                ("s['pulls'][0]['base']['ref'] = 'release'", 'retargeted'),
-                               ("s['policy'] += 'IyB4'", 'policy changed')):
+                               (self.advance('main'), 'policy changed'),
+                               ("s['branches'] = {}", 'GitHub API read failed')):
             with self.subTest(code):
                 self.state = json.loads(json.dumps(original))
                 self.save()
@@ -415,32 +433,50 @@ class Verdicts(Fixture):
         self.verdict('failure', 'more than one open PR')
 
     def test_policy_is_the_target_repository_s_own(self):
-        self.state['policy'] = base64.b64encode(b'# the target repository\n').decode()
+        self.state['policies'][MAIN] = '# the target repository\n'
         self.save()
         self.publish()
         self.assertEqual((self.stub / 'policy-seen').read_text(), '# the target repository\n')
 
     def test_the_policy_is_the_target_branch_s(self):
-        release = base64.b64encode(b'# the release branch\n').decode()
         self.state['pulls'][0]['base']['ref'] = 'release/1'
-        self.state['base_policies']['release/1'] = release
+        self.state['branches']['release/1'] = RELEASE
+        self.state['policies'][RELEASE] = '# the release branch\n'
         self.save()
         self.verdict('success', 'no unresolved findings')
         self.assertEqual((self.stub / 'policy-seen').read_text(), '# the release branch\n')
         # The branch advances to a stricter policy; its name, the default
-        # policy and the hub revision all stay the same.
-        self.during("s['base_policies']['release/1'] += 'IyB4'")
+        # policy, the PR's base.sha and the hub revision all stay the same.
+        self.during(self.advance('release/1'))
         self.state['pulls'][0]['updated_at'] = at(1)
         self.save()
         self.verdict('failure', 'policy changed')
 
     def test_a_target_branch_without_a_policy_uses_the_default(self):
         self.state['pulls'][0]['base']['ref'] = 'old'
+        self.state['branches']['old'] = RELEASE
+        self.state['policies'][RELEASE] = None
         self.save()
         self.verdict('success', 'no unresolved findings')
-        self.state['fail'] = [['GET', 'contents', 0]]  # unreadable is not absent
-        self.save()
-        self.verdict('failure', 'GitHub API read failed')
+        self.assertEqual((self.stub / 'policy-seen').read_text(), POLICY)
+
+    def test_an_unproven_target_branch_never_uses_the_default(self):
+        """GitHub's 404 for an unknown commit is not a missing file."""
+        def no_branch(): del self.state['branches']['old']
+        def no_commit(): del self.state['policies'][RELEASE]
+        def no_probe(): self.state['fail'] = [['GET', '/commits/1+$', 0]]
+        def no_contents(): self.state['fail'] = [['GET', 'contents', 0]]
+        self.state['pulls'][0]['base']['ref'] = 'old'
+        self.state['branches']['old'] = RELEASE
+        self.state['policies'][RELEASE] = None
+        original = json.loads(json.dumps(self.state))
+        for change in (no_branch, no_commit, no_probe, no_contents):
+            with self.subTest(change.__name__):
+                self.state = json.loads(json.dumps(original))
+                change()
+                self.save()
+                self.verdict('failure', 'GitHub API read failed')
+                self.assertFalse((self.stub / 'policy-seen').exists())
 
     def test_gate_scripts_get_no_hub_credential(self):
         self.publish(GITHUB_TOKEN='hub-token')
@@ -465,6 +501,26 @@ class Pass(Fixture):
         self.assertEqual(self.newest()[1], 'failure')
         self.assertIn('GitHub API read failed', self.newest()[2])
 
+    def test_a_green_records_the_policy_it_was_evaluated_under(self):
+        """#3074: both PRs are held under policy A, B replaces it while the
+        first is evaluated, and then A returns."""
+        self.state['pulls'].append(self.pull(2, HEAD2))
+        for head in (HEAD, HEAD2):
+            self.seed('app', 'success', -5, head=head)
+        self.state['tip'] = 'd' * 40  # new gate code makes both due, and held
+        self.save()
+        self.during(self.advance('main'))
+        self.publish(PUBLISHER_REVISION='d' * 40)
+        self.assertEqual((self.stub / 'policy-seen').read_text(), POLICY)
+        for head in (HEAD, HEAD2):
+            self.assertEqual(self.newest(head)[1], 'failure')
+            self.assertIn('policy changed', self.newest(head)[2])
+        self.state['branches']['main'] = MAIN
+        self.save()
+        (self.stub / 'during').unlink()
+        self.assertEqual(self.publish(PUBLISHER_REVISION='d' * 40).count(': due ('), 2)
+        self.assertEqual(self.newest(HEAD2)[1], 'success')
+
     def test_a_green_is_not_reused_across_a_policy_or_code_change(self):
         original = json.loads(json.dumps(self.state))
         for name in ('policy', 'code'):
@@ -478,7 +534,8 @@ class Pass(Fixture):
                 self.set(gate='1')
                 extra = {}
                 if name == 'policy':
-                    self.state['policy'] += 'IyB4'
+                    self.state['branches']['main'] = NEXT
+                    self.state['policies'][NEXT] = POLICY + '# stricter\n'
                 else:
                     self.state['tip'] = 'd' * 40
                     extra['PUBLISHER_REVISION'] = 'd' * 40
@@ -586,6 +643,54 @@ class Pass(Fixture):
 class ClearanceGate(Fixture):
     """merge-clearance-gate.sh is what refuses an App green nobody refreshes."""
 
+    def parsers(self, *working):
+        """Leave the gate only these YAML parsers: 'pyyaml' or none."""
+        for name in ('yq', 'ruby'):
+            self.script(self.tmp / 'bin' / name, '#!/bin/sh\nexit 1\n')
+        refuse = '' if 'pyyaml' in working else 'case "$*" in *"import yaml"*) exit 1 ;; esac\n'
+        self.script(self.tmp / 'bin/python3', f'#!/bin/sh\n{refuse}exec {shlex.quote(sys.executable)} "$@"\n')
+
+    def test_without_the_app_no_parser_is_needed(self):
+        for working in ((), ('pyyaml',)):
+            self.parsers(*working)
+            for policy in ('', '    # publisher_app_id: <App ID>\n', "    pattern: '\\d+\\.md$'\n",
+                           '    since: 2026-12-30\n', '    note: "caf\u00e9"\n'):
+                with self.subTest(policy, working=working):
+                    rc, out = self.gate(policy)
+                    self.assertEqual(rc, 0, out)
+
+    def test_an_undetermined_app_setting_blocks(self):
+        for working, policy in (((), f'    publisher_app_id: {APP}\n'),
+                                ((), f'    "publisher\\u005fapp_id": {APP}\n'),
+                                ((), f'    "publisher\\x5Fapp_id": {APP}\n'),
+                                ((), f'    ? "publisher_\\\n      app_id"\n    : {APP}\n'),
+                                (('pyyaml',), f'    since: 2026-12-30\n    publisher_app_id: {APP}\n'),
+                                (('pyyaml',), f'  publisher_app_id: {APP}\n')):
+            with self.subTest(policy):
+                self.parsers(*working)
+                rc, out = self.gate(policy)
+                self.assertEqual(rc, 2, out)
+                self.assertRegex(out, 'publisher_app_id is unknown|whether the App is configured is unknown')
+
+    def test_what_proves_the_app_key_absent(self):
+        """The text check itself; anything it cannot rule out is parsed."""
+        text = (ROOT / 'scripts/merge-clearance-gate.sh').read_text()
+        body = re.search(r'^policy_may_name_publisher_app\(\) \{.*?^\}$', text, re.M | re.S)[0]
+        policy = self.tmp / 'policy.yml'
+        def may():
+            done = subprocess.run(['bash', '-c', f'set -euo pipefail\n{body}\npolicy_may_name_publisher_app "$1"',
+                                   '_', str(policy)], capture_output=True)
+            return done.returncode == 0
+        self.assertTrue(may())  # unreadable
+        for raw, expected in ((b'a: 1\n', False), (b'  # publisher_app_id: 5\r\n', False), (b"a: '\\d\\.'\n", False),
+                              (b'a: 1 # publisher_app_id\n', True), (b'# c\rpublisher_app_id: 5\n', True),
+                              (b'"publisher_\\\r\n  app_id": 5\n', True), (b'"\\U0000005f": 5\n', True),
+                              ('publisher_app_id: 5\n'.encode('utf-16'), True),
+                              ('# c\u2028publisher_app_id: 5\n'.encode(), True)):
+            with self.subTest(raw):
+                policy.write_bytes(raw)
+                self.assertEqual(may(), expected)
+
     def gate(self, policy=f'    publisher_app_id: {APP}\n', *args):
         work = self.tmp / 'gate'
         (work / '.github').mkdir(parents=True, exist_ok=True)
@@ -655,6 +760,10 @@ class ClearanceGate(Fixture):
         self.state['fail'] = []
         self.seed('app', 'success')
         self.state['runs'][0]['completed_at'] = 'soon'
+        rc, out = self.gate()
+        self.assertEqual(rc, 2, out)
+        self.state['app_filter_ignored'] = True
+        self.state['runs'][0].update(completed_at=at(-5), app={'slug': 'ghost'})
         rc, out = self.gate()
         self.assertEqual(rc, 2, out)
 

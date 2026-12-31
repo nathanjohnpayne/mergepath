@@ -102,6 +102,8 @@ Before enabling these callers on a runner, run this read-only probe from its tru
 bash -c 'source scripts/lib/feedback-policy-helpers.sh; policy_yaml_to_json .github/review-policy.yml >/dev/null'
 ```
 
+`scripts/merge-clearance-gate.sh` itself needs a parser only when the policy may set `codex.p1_gate.publisher_app_id` (#3070): the name appears outside a comment, or the file holds an escape that could spell it. It then exits 2 if the policy does not parse. Any other policy gives the same result with or without a parser.
+
 Native checker fixtures verify that unavailable parsers refuse before the next commit lookup; parser availability does not weaken approval, head anchoring or feedback gates.
 
 ## Feedback snapshot recovery

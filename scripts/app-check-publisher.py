@@ -34,8 +34,8 @@ green is published over a head, base policy or relay inventory that moved, and
 nothing in the nudge payload reaches a verdict.
 """
 
-import base64
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -146,6 +146,11 @@ class Pull:
         self.number = require(raw.get('number') if isinstance(raw, dict) else None, int, 'PR number')
         self.head = require((head or {}).get('sha'), str, f'PR #{self.number} head')
         self.base = require((base or {}).get('ref'), str, f'PR #{self.number} base')
+        self.default_branch = require(((base or {}).get('repo') or {}).get('default_branch'), str,
+                                      f'PR #{self.number} default branch')
+        # What this evaluation runs under, fixed when its check run is opened.
+        self.policy = None
+        self.policy_error = 'the review policy was not read'
         self.updated = parse_time(raw.get('updated_at'))
         if not SHA_RE.fullmatch(self.head):
             raise ReadError(f'PR #{self.number} head has an unexpected shape')
@@ -194,36 +199,44 @@ class Publisher:
                 own.append(run)
         return sorted(own, key=lambda run: run['id'], reverse=True)
 
-    def policy(self, base, fresh=False):
-        """(blob sha, content) of the policy governing PRs into this branch.
+    def tip(self, branch):
+        """The commit the target repository's branch points at now."""
+        raw = gh([f'repos/{self.repo}/git/ref/heads/{urllib.parse.quote(branch)}'])
+        sha = (raw.get('object') or {}).get('sha') if isinstance(raw, dict) else None
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha) or raw.get('ref') != f'refs/heads/{branch}':
+            raise ReadError(f'the tip of {self.repo} branch {branch} has an unexpected shape')
+        return sha
 
-        That is the target branch's own policy (#769). A branch that predates
-        the file falls back to the default branch's, as resolve_base_policy.sh
-        does.
+    def policy(self, pull, fresh=False):
+        """(digest, content) of the policy governing PRs into this PR's base.
+
+        resolve_base_policy.sh owns the rule (#769): the target branch's own
+        policy, or the default branch's once the commit is proven to exist
+        without the file. It is given the branch's current tip, not the PR's
+        base.sha, which GitHub leaves behind when the branch moves.
         """
-        if fresh or base not in self.policies:
-            path = f'repos/{self.repo}/contents/{POLICY_PATH}'
+        if fresh or pull.base not in self.policies:
             try:
-                raw = gh([f'{path}?ref={urllib.parse.quote(base, safe="")}'])
-            except ReadError as error:
-                if 'HTTP 404' not in str(error):
-                    raise
-                raw = gh([path])
-            self.policies[base] = self.parse_policy(raw)
-        return self.policies[base]
+                done = subprocess.run(
+                    ['scripts/workflow/resolve_base_policy.sh', '--repo', self.repo, '--base-ref', pull.base,
+                     '--base-sha', self.tip(pull.base), '--default-branch', pull.default_branch,
+                     '--materialize-default'],
+                    cwd=self.workdir, env={**self.script_env(), 'TMPDIR': str(self.workdir)},
+                    text=True, errors='replace', capture_output=True, timeout=120)
+                if done.returncode != 0:
+                    raise ReadError(f'{POLICY_PATH} for {self.repo} branch {pull.base}: '
+                                    f'{one_line(done.stderr) or "the resolver failed"}')
+                content = Path(done.stdout.strip()).read_bytes()
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise ReadError(f'{POLICY_PATH} for {self.repo} branch {pull.base}: {error}') from error
+            if not content.strip():
+                raise ReadError(f'{POLICY_PATH} for {self.repo} branch {pull.base} is empty')
+            self.policies[pull.base] = hashlib.sha256(content).hexdigest(), content
+        return self.policies[pull.base]
 
-    def parse_policy(self, raw):
-        try:
-            content = base64.b64decode(require(raw.get('content'), str, POLICY_PATH))
-        except (AttributeError, ValueError) as error:
-            raise ReadError(f'{POLICY_PATH} of {self.repo} is not readable') from error
-        if not content.strip():
-            raise ReadError(f'{POLICY_PATH} of {self.repo} is empty')
-        return require(raw.get('sha'), str, f'{POLICY_PATH} sha'), content
-
-    def inputs(self, pull):
-        """The policy and gate code a verdict on this PR would come from now."""
-        return f':{self.policy(pull.base)[0][:12]}:{self.revision[:12]}'
+    def inputs(self, policy):
+        """What a verdict records: the policy and gate code it came from."""
+        return f':{policy[0][:12]}:{self.revision[:12]}'
 
     def budget(self):
         resources = require(gh(['rate_limit']).get('resources'), dict, 'rate_limit')
@@ -251,7 +264,7 @@ class Publisher:
         if pull.updated >= started:
             return 'activity'
         # Neither a policy change nor new gate code touches the PR itself.
-        if not str(newest.get('external_id') or '').endswith(self.inputs(pull)):
+        if not str(newest.get('external_id') or '').endswith(self.inputs(self.policy(pull))):
             return 'changed inputs'
         if newest.get('conclusion') != 'success':
             if self.event == 'repository_dispatch' and age < RED_RECHECK_SECONDS:
@@ -264,8 +277,10 @@ class Publisher:
     def open_generation(self, pull):
         """Create the pending run for this evaluation; it blocks until closed."""
         try:
-            inputs = self.inputs(pull)
-        except ReadError:
+            pull.policy = self.policy(pull)
+            inputs = self.inputs(pull.policy)
+        except ReadError as error:
+            pull.policy_error = str(error)
             inputs = ':unreadable'  # matches nothing; the evaluation reports it
         try:
             run = gh(['-X', 'POST', f'repos/{self.repo}/check-runs'], body={
@@ -331,14 +346,17 @@ class Publisher:
         shutil.copytree(SCRIPTS_DIR, self.workdir / 'scripts', symlinks=True)
         (self.workdir / POLICY_PATH).parent.mkdir()
 
-    def run(self, command, extra=None):
+    def script_env(self):
         env = {key: value for key, value in os.environ.items()
                if key not in ('HUB_READ_TOKEN', 'GITHUB_TOKEN', 'GITHUB_OUTPUT', 'GITHUB_ENV',
                               'GITHUB_STEP_SUMMARY', 'GITHUB_PATH')}
+        return {**env, 'GITHUB_REPOSITORY': self.repo}
+
+    def run(self, command, extra=None):
         # One policy file for every script: accounting would otherwise resolve
         # its own copy, which can differ from the one the thread scan reads.
-        env.update({'GITHUB_REPOSITORY': self.repo,
-                    'REVIEW_FEEDBACK_ACCOUNTING_CONFIG': str(self.workdir / POLICY_PATH)}, **(extra or {}))
+        env = {**self.script_env(), 'REVIEW_FEEDBACK_ACCOUNTING_CONFIG': str(self.workdir / POLICY_PATH),
+               **(extra or {})}
         try:
             done = subprocess.run(command, cwd=self.workdir, env=env, text=True, errors='replace',
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=EVALUATION_TIMEOUT)
@@ -354,7 +372,9 @@ class Publisher:
 
     def evaluate(self, pull, identity):
         """(conclusion, title, summary). Only a proven clear is a success."""
-        (self.workdir / POLICY_PATH).write_bytes(self.policy(pull.base)[1])
+        if pull.policy is None:
+            raise ReadError(pull.policy_error)
+        (self.workdir / POLICY_PATH).write_bytes(pull.policy[1])
         rc, output, before = self.relay(pull)
         if rc == 1:
             return 'failure', 'Codex P1: feedback archive relay still pending', output
@@ -388,8 +408,7 @@ class Publisher:
             return 'the head moved, closed or gained a second PR during evaluation'
         if current[0].base != pull.base:
             return 'the PR was retargeted during evaluation'
-        evaluated = self.policy(pull.base)[0]
-        if self.policy(pull.base, fresh=True)[0] != evaluated:
+        if self.policy(current[0], fresh=True)[0] != pull.policy[0]:
             return 'the review policy changed during evaluation'
         if self.hub_tip() != self.revision:
             return "the hub's gate code changed during evaluation"
@@ -451,8 +470,8 @@ class Publisher:
             if why:
                 due.append((why, pull, [p.number for p in sharers]))
         # The named head first, then heads whose standing verdict predates
-        # activity, the policy or the gate code. Those are held before anything is evaluated, so an old green
-        # does not wait behind another PR's evaluation.
+        # activity, the policy or the gate code. Those are held before anything
+        # is evaluated, so an old green does not wait behind another PR.
         order = {'nudged': 0, 'activity': 1, 'changed inputs': 1}
         due.sort(key=lambda row: (order.get(row[0], 2), row[1].number))
         held = {}
@@ -511,7 +530,7 @@ def health(env):
     """Say on the hub's PRs that the publisher itself is broken.
 
     Runs with the hub's GITHUB_TOKEN, so it cannot write the App's context and
-    does not try: that context is already blocked, and this names the reason.
+    does not try. It names the reason; it does not block anything by itself.
     """
     repo, result = env.get('HUB_REPO', ''), env.get('PUBLISH_RESULT', '')
     run_id = env.get('GITHUB_RUN_ID', '')
@@ -555,9 +574,9 @@ def health(env):
                 'conclusion': 'success' if healthy else 'failure', 'completed_at': stamp(),
                 'external_id': f'{EXTERNAL_ID_PREFIX}health:{run_id}',
                 'output': {'title': title, 'summary': (
-                    f'{url}\n\nWhile the publisher is down, a new head has no App verdict for "{CONTEXT}" and '
-                    'stays blocked. An older App green still counts, and "Merge clearance gate" goes red once '
-                    'that green passes its age limit. '
+                    f'{url}\n\nThis check only reports the outage. A new head without an App verdict for '
+                    f'"{CONTEXT}" is blocked only if branch protection requires that check from the App, and '
+                    '"Merge clearance gate" goes red on an old App green only if the review policy names the App. '
                     'docs/audits/check-publisher-app-setup.md has the repair and rollback steps.')}})
         except (ReadError, KeyError, TypeError) as error:
             failed += 1
