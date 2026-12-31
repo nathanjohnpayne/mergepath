@@ -155,13 +155,15 @@ Estimated from that, not yet measured: a red PR re-evaluated on every scheduled 
 
 ## Rollback
 
-Repoint the pin first. Branch protection then uses the old publisher again, which is still running. That alone does not free a PR whose current head has a red App or health check; the steps after the command cover those.
+First make sure the old publisher works. During the canary it is still running. If it has been retired, restore it and confirm that it posts "Codex P1 unresolved threads" as GitHub Actions on a new head. Otherwise the restored pin waits for a check that nobody posts.
+
+Then repoint the pin. The command changes only this context and keeps every other current setting:
 
 ```bash
-jq '{strict, checks: [.checks[] | {context, app_id}]}' required-checks-before.json | gh api -X PATCH repos/nathanjohnpayne/mergepath/branches/main/protection/required_status_checks --input -
+gh api repos/nathanjohnpayne/mergepath/branches/main/protection/required_status_checks | jq '{strict, checks: [.checks[] | {context, app_id} | if .context == "Codex P1 unresolved threads" then .app_id = 15368 else . end]}' | gh api -X PATCH repos/nathanjohnpayne/mergepath/branches/main/protection/required_status_checks --input -
 ```
 
-Then set `APP_CHECK_PUBLISHER_ENABLED` to `false`, and revert the pin PR if it was merged. No later pass runs, so a red App check or a red "App check publisher" health check stays on any head that has one. It no longer blocks the merge on GitHub, but the PR reads `UNSTABLE` and `gh-pr-guard.sh` refuses it. Give each such PR a new head, for example with **Update branch**, and let the old publisher evaluate that head. The rollback is complete when no open PR has a red from the App or the health check on its current head.
+Branch protection now uses the old publisher, but a PR whose current head has a red App or health check is not free yet. Set `APP_CHECK_PUBLISHER_ENABLED` to `false`, and revert the pin PR if it was merged. No later pass runs, so a red App check or a red "App check publisher" health check stays on any head that has one. It no longer blocks the merge on GitHub, but the PR reads `UNSTABLE` and `gh-pr-guard.sh` refuses it. Give each such PR a new head, for example with **Update branch**, and let the old publisher evaluate that head. The rollback is complete when no open PR has a red from the App or the health check on its current head.
 
 If you turn the publisher off while the pin still names the App, no health check is posted either: new heads read "Expected", and old greens are refused only once they pass the age limit.
 
