@@ -354,10 +354,10 @@ def runs(status="completed", concl="success", done="2026-10-14T02:58:00Z", base=
     for k, c in enumerate(CTX):
         if c in skip:
             continue
-        out.append({"name": c, "id": base + k, "status": status, "conclusion": concl if status == "completed" else None,
+        out.append({"name": c, "id": base + k, "app": {"slug": "github-actions"}, "status": status, "conclusion": concl if status == "completed" else None,
                     "completed_at": done if status == "completed" else None, "details_url": f"https://github.com/o/r/runs/{base + k}"})
         if job_green:
-            out.append({"name": c, "id": base + 500 + k, "status": "completed", "conclusion": "success",
+            out.append({"name": c, "id": base + 500 + k, "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success",
                         "completed_at": done, "details_url": "https://github.com/o/r/actions/runs/1/job/2"})
     return out
 def pr(n, upd="2026-10-14T02:50:00Z"):
@@ -365,8 +365,12 @@ def pr(n, upd="2026-10-14T02:50:00Z"):
     # base repository by id, and the author is readable (#3041 audit).
     return {"number": n, "head": {"sha": f"{n:040x}", "repo": {"fork": False, "id": 1}}, "base": {"repo": {"id": 1}},
             "user": {"login": "nathanjohnpayne"}, "updated_at": upd}
-newest_hold = runs(base=1000) + [{"name": c, "id": 2000 + k, "status": "in_progress", "conclusion": None,
+newest_hold = runs(base=1000) + [{"name": c, "id": 2000 + k, "app": {"slug": "github-actions"}, "status": "in_progress", "conclusion": None,
                                   "completed_at": None, "details_url": f"https://github.com/o/r/runs/{2000 + k}"} for k, c in enumerate(CTX)]
+# The App publisher's newer green carries the same name on the same head. It is
+# not proof about this publisher's own slot (#3070).
+app_green = {"name": "Codex P1 unresolved threads", "id": 3000, "app": {"slug": "mergepath-check-publisher"}, "status": "completed",
+             "conclusion": "success", "completed_at": "2026-10-14T02:58:00Z", "details_url": "https://github.com/o/r/actions/workflows/app-check-publisher.yml"}
 fx = {
   "pass_start": "2026-10-14T03:00:00Z",
   "rl_reset": 1791948000,
@@ -381,7 +385,7 @@ fx = {
     "0000000000000000000000000000000000000005": runs(),                                     # activity after verdict: due
     "0000000000000000000000000000000000000006": runs(done="2026-10-14T02:40:00Z"),          # quiet, 20 min old: current at 1800s (was due at 900s)
     "000000000000000000000000000000000000000b": runs(done="2026-10-14T02:25:00Z"),         # quiet since, but older than 1800s: due
-    "0000000000000000000000000000000000000008": runs(skip=("Codex P1 unresolved threads",)),# missing context: due
+    "0000000000000000000000000000000000000008": runs(skip=("Codex P1 unresolved threads",)) + [app_green],# missing here, green from the App publisher (#3070): due
     "0000000000000000000000000000000000000009": runs(concl="failure", job_green=True),      # job-run green must not count: due
     "000000000000000000000000000000000000000a": newest_hold,                               # newer hold beats older green: due
   },

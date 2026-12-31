@@ -1101,6 +1101,10 @@ jobs:
         if: matrix.shard == 1
         run: ./scripts/ci/check_agent_review_triage_defers || { rc=$?; if [ ! -f scripts/ci/check_agent_review_triage_defers ] && [ ! -f scripts/sync-to-downstream.sh ]; then echo "check_agent_review_triage_defers not on this tree yet — soft pass (kit skew)"; exit 0; fi; exit "$rc"; }
 
+      - name: check_app_check_publisher
+        if: matrix.shard == 7
+        run: ./scripts/ci/check_app_check_publisher || { rc=$?; if [ ! -f scripts/ci/check_app_check_publisher ] && [ ! -f scripts/sync-to-downstream.sh ]; then echo "check_app_check_publisher not on this tree yet — soft pass (kit skew)"; exit 0; fi; exit "$rc"; }
+
       - name: check_cockpit
         if: matrix.shard == 3
         run: ./scripts/ci/check_cockpit --check || { rc=$?; if [ ! -f scripts/ci/check_cockpit ] && [ ! -f scripts/sync-to-downstream.sh ]; then echo "check_cockpit not on this tree yet — soft pass (kit skew)"; exit 0; fi; exit "$rc"; }

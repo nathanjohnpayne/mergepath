@@ -183,6 +183,11 @@ is_covered() {
 # Keep entries SPECIFIC. A pattern broad enough to swallow a real
 # consumer-wired dependency would re-open the #519/#521 gap.
 ALLOW_LIST=(
+  # App check publisher (#3070): hub-only workflow, publisher and suite.
+  # check_app_check_publisher ships in the CI kit and marker-first SKIPs.
+  ".github/workflows/app-check-publisher.yml"
+  "scripts/app-check-publisher.py"
+  "tests/test_app_check_publisher.py"
   # Cockpit runtime and fixture suite are local hub-only tooling (#1586).
   # check_cockpit ships in the CI kit and marker-first SKIPs on consumers.
   "scripts/cockpit.sh"

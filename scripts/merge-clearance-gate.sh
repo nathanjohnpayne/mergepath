@@ -39,6 +39,12 @@
 #   REPO       Optional. "owner/repo". Falls back to $REPO env, then to
 #              the current repo via `gh repo view`.
 #
+# Runtime: gh, jq, awk and the POSIX tools. A structured YAML parser (mikefarah
+#   yq v4, Python 3 with PyYAML, or Ruby) is needed when the policy may name the
+#   check-publisher App (#3070), and always by codex-review-check.sh, which the
+#   external-review path runs. Without one the first case exits 2. See
+#   docs/agents/testing-requirements.md, "Direct checker runtime prerequisites".
+#
 # Environment:
 #   GH_TOKEN   Required. Needs pull_requests:read (+ the read scopes
 #              codex-review-check.sh needs for the external-review path).
@@ -206,6 +212,14 @@ if [ ! -r "$SCRIPT_DIR/lib/dependabot-commit-provenance.sh" ]; then
 fi
 # shellcheck source=lib/dependabot-commit-provenance.sh
 . "$SCRIPT_DIR/lib/dependabot-commit-provenance.sh"
+
+# The one YAML parser for the App check publisher settings (#3070).
+if [ ! -r "$SCRIPT_DIR/lib/feedback-policy-helpers.sh" ]; then
+  echo "ERROR: feedback-policy helper missing: $SCRIPT_DIR/lib/feedback-policy-helpers.sh" >&2
+  exit 2
+fi
+# shellcheck source=lib/feedback-policy-helpers.sh
+. "$SCRIPT_DIR/lib/feedback-policy-helpers.sh"
 
 # --- argument parsing -------------------------------------------------------
 
@@ -1009,6 +1023,79 @@ if [ "$DERIVE_ONLY" != "true" ] && [ "$PHASE_4_DERIVE_ONLY" != "true" ] && [ "$R
     | mergepath_blocking_labels_csv)
   if [ -n "$HOLD_LABELS" ]; then
     block "human-controlled blocking labels present: $HOLD_LABELS. A human must release the hold before merge clearance."
+  fi
+fi
+
+# --- App check publisher outage (#3070) --------------------------------------
+#
+# Once a repository pins "Codex P1 unresolved threads" to the check-publisher
+# App, only that App can write the context. If the App stops publishing, its
+# last green keeps satisfying branch protection while nothing re-evaluates it.
+# This gate runs under another identity, so it can report that verdict as
+# expired, with a reason that cannot be mistaken for a review finding.
+#
+# Reporting is not yet enforcing (#3073): the red a GITHUB_TOKEN writer posts
+# from this verdict can join a superseded suite and not count. The App must not
+# be pinned until that is solved; tests/test_app_check_publisher.py refuses it.
+#
+# Inert until the policy names the App (codex.p1_gate.publisher_app_id), which
+# the owner sets in the change that switches the pin. A missing or incomplete
+# App run is only logged: GitHub already blocks on it, and a red here would
+# outlive the first verdict. An unreadable answer is never a pass.
+
+# policy_may_name_publisher_app <policy> -- 1 only when the text proves that no
+# key in it can be publisher_app_id, so a run without the App needs no YAML
+# parser. The name must then appear outside a comment, or be spelled with a \x,
+# \u or \U escape or an escaped line break. NUL bytes (UTF-16) and any error
+# read as "may". The caller parses the policy, and blocks if it cannot.
+policy_may_name_publisher_app() {
+  local rc=0
+  LC_ALL=C tr -d '\000' <"$1" | LC_ALL=C cmp -s - "$1" || return 0
+  LC_ALL=C awk '
+    /^[ \t]*#[ -~\t]*\r?$/ { next }
+    /publisher_app_id/ || /\\([xuU]|\r?$)/ { found = 1 }
+    END { exit !found }' "$1" || rc=$?
+  [ "$rc" -ne 1 ]
+}
+if [ "$DERIVE_ONLY" != "true" ] && [ "$PHASE_4_DERIVE_ONLY" != "true" ] && [ "$RATE_LIMIT_PROTECTION_ONLY" != "true" ]; then
+  PUBLISHER_APP_ID=""
+  if [ -f "$POLICY_CONFIG" ] && policy_may_name_publisher_app "$POLICY_CONFIG"; then
+    PUBLISHER_POLICY=$(policy_yaml_to_json "$POLICY_CONFIG") && [ -n "$PUBLISHER_POLICY" ] \
+      || die 2 "$POLICY_CONFIG could not be parsed; codex.p1_gate.publisher_app_id is unknown"
+    PUBLISHER_APP_ID=$(policy_json_field "$PUBLISHER_POLICY" codex.p1_gate.publisher_app_id int) \
+      || die 2 "codex.p1_gate.publisher_app_id must be a positive integer"
+    # A misplaced key, or one behind a YAML merge the parser left unexpanded.
+    [ -n "$PUBLISHER_APP_ID" ] \
+      || jq -e '[.. | objects | keys[] | select(. == "publisher_app_id")] == []' <<<"$PUBLISHER_POLICY" >/dev/null \
+      || die 2 "$POLICY_CONFIG names publisher_app_id outside codex.p1_gate; whether the App is configured is unknown"
+  fi
+  if [ -n "$PUBLISHER_APP_ID" ]; then
+    PUBLISHER_MAX_AGE=$(policy_json_field "$PUBLISHER_POLICY" codex.p1_gate.publisher_verdict_max_age_minutes int) \
+      || die 2 "codex.p1_gate.publisher_verdict_max_age_minutes must be a positive integer"
+    PUBLISHER_MAX_AGE=${PUBLISHER_MAX_AGE:-90}
+    [[ "$PUBLISHER_APP_ID" =~ ^[1-9][0-9]*$ ]] \
+      || die 2 "codex.p1_gate.publisher_app_id must be a positive integer; got '$PUBLISHER_APP_ID'"
+    [[ "$PUBLISHER_MAX_AGE" =~ ^[1-9][0-9]{0,4}$ ]] \
+      || die 2 "codex.p1_gate.publisher_verdict_max_age_minutes must be a positive integer; got '$PUBLISHER_MAX_AGE'"
+    PUBLISHER_RUNS=$(gh api --paginate --slurp \
+      "repos/$REPO/commits/$HEAD_SHA/check-runs?check_name=Codex%20P1%20unresolved%20threads&app_id=$PUBLISHER_APP_ID&filter=all&per_page=100" 2>/dev/null) \
+      || die 2 "App check publisher state unknown: could not read app $PUBLISHER_APP_ID's check runs on $HEAD_SHA"
+    # One word: none | open | red | fresh | stale. Anything malformed fails jq.
+    PUBLISHER_STATE=$(jq -er --argjson app "$PUBLISHER_APP_ID" --argjson max "$((PUBLISHER_MAX_AGE * 60))" '
+      if type == "array" and length > 0 and all(.[]; (.check_runs | type) == "array")
+        and all(.[].check_runs[]; (.app.id | type) == "number") then . else error("shape") end
+      | [ .[].check_runs[] | select(.app.id == $app and .name == "Codex P1 unresolved threads") ]
+      | max_by(.id)
+      | if . == null then "none"
+        elif .status != "completed" then "open"
+        elif .conclusion != "success" then "red"
+        elif (now - (.completed_at | fromdateiso8601)) > $max then "stale"
+        else "fresh" end' <<<"$PUBLISHER_RUNS" 2>/dev/null) \
+      || die 2 "App check publisher state unknown: app $PUBLISHER_APP_ID's check runs on $HEAD_SHA have an unexpected shape"
+    log "App check publisher verdict on HEAD: $PUBLISHER_STATE (app $PUBLISHER_APP_ID, limit ${PUBLISHER_MAX_AGE}m)"
+    if [ "$PUBLISHER_STATE" = "stale" ]; then
+      block "App check publisher unavailable (not a review finding): its newest \"Codex P1 unresolved threads\" verdict on $HEAD_SHA is older than $PUBLISHER_MAX_AGE minutes, so nothing is re-evaluating it. Repair the publisher, or roll the pin back (#3070)."
+    fi
   fi
 fi
 

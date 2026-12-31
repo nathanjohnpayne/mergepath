@@ -1031,6 +1031,7 @@ paths:
       - "scripts/lib/blocking-labels.sh"   # #1277, holds apply before clearance exemptions
       - "scripts/lib/gh-api-array.sh"   # #1008, hard-sourced paginated list reads
       - "scripts/lib/dependabot-commit-provenance.sh"   # Dependabot arm requires Dependabot-only commits
+      - "scripts/lib/feedback-policy-helpers.sh"   # #3070, parsed App check publisher settings
       - "scripts/lib/p4b-review-provenance.sh"   # #2968, the delegated checker hard-sources it
   - path: scripts/required-check-suite-eligibility.sh
     # #1261: read-only. Applies GitHub's documented rule that required checks

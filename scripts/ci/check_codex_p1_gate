@@ -559,7 +559,8 @@ if relay_job.is_a?(Hash)
   # shapes a fork-supplied handoff may carry, so a fork can make this workflow
   # post it as github-actions[bot]. Require the unforgeable half too -- a
   # completed CHECK_NAME generation already on the bound head, which only a
-  # privileged token can publish -- and require the two to be conjoined in one
+  # privileged token can publish, posted by GitHub Actions rather than the App
+  # publisher (#3070) -- and require the two to be conjoined in one
   # condition rather than merely both present somewhere in the step.
   missing_probe = missing_body.index(%q{repos/$REPO/commits/$HEAD_SHA/check-runs})
   missing_complete = missing_body.index(%q{if [ "$published_lease" = true ] && jq -e --arg body "$complete"})
@@ -571,7 +572,7 @@ if relay_job.is_a?(Hash)
     [missing_probe, missing_complete, missing_identity, missing_skip, missing_publish].all? &&
       missing_probe < missing_complete && missing_complete < missing_identity &&
       missing_identity < missing_skip && missing_skip < missing_publish &&
-      missing_body.include?(%q{select(.name == $name and .status == "completed")}),
+      missing_body.include?(%q{select(.name == $name and .status == "completed" and (.app.slug // "") == "github-actions")}),
     "missing-handoff publisher fails an already-archived source run, or suppresses itself on a forgeable marker alone, instead of requiring an Actions-authored completion marker AND a published head generation"
   )
   relay_run = relay_steps.map { |step| step["run"] }.compact.find do |run|
