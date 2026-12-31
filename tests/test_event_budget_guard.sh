@@ -717,9 +717,9 @@ due_case() {  # <context> <title> <pass start> -> prints "due" or "not-due <reas
     ["Merge clearance gate","Codex P1 unresolved threads","CodeRabbit unresolved blocking findings"]
     | to_entries | map(
         if .value == $c then {name:.value, head_sha:$h, id:(100 + .key), status:"completed", conclusion:"failure",
-                              completed_at:"2026-10-16T01:00:00Z", output:{title:$t}, details_url:"https://x/runs/1"}
+                              app:{slug:"github-actions"}, completed_at:"2026-10-16T01:00:00Z", output:{title:$t}, details_url:"https://x/runs/1"}
         else {name:.value, head_sha:$h, id:(100 + .key), status:"completed", conclusion:"success",
-              completed_at:"2026-10-16T01:00:00Z", output:{title:"ok"}, details_url:"https://x/runs/1"} end)' \
+              app:{slug:"github-actions"}, completed_at:"2026-10-16T01:00:00Z", output:{title:"ok"}, details_url:"https://x/runs/1"} end)' \
     >"$T/state/runs.json"
   (
     cd "$W"
