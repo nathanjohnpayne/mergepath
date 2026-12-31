@@ -509,6 +509,18 @@ class Pass(Fixture):
         self.publish(GITHUB_RUN_ATTEMPT='2')
         self.assertEqual(len(self.app_runs()), 1)
 
+    def test_a_green_from_replaced_hub_code_is_not_published(self):
+        self.state['tip'] = 'd' * 40
+        self.save()
+        self.publish()
+        self.assertEqual(self.newest()[1], 'failure')
+        self.assertIn("the hub's gate code changed", self.newest()[2])
+        self.state['fail'] = [['GET', 'commits/HEAD', 0]]
+        self.save()
+        self.publish()
+        self.assertEqual(self.newest()[1], 'failure')
+        self.assertIn('GitHub API read failed', self.newest()[2])
+
     def test_usage_is_measured(self):
         summary = self.tmp / 'summary'
         self.publish(GITHUB_STEP_SUMMARY=str(summary))
@@ -573,6 +585,24 @@ class ClearanceGate(Fixture):
                        '    publisher_verdict_max_age_minutes: 0\n'):
             with self.subTest(policy):
                 self.assertEqual(self.gate(policy)[0], 2)
+
+    def test_quoted_and_flow_style_settings_are_read(self):
+        self.seed('app', 'success', -31)
+        for policy in (f'    "publisher_app_id": {APP}\n    "publisher_verdict_max_age_minutes": 30\n',
+                       f"    'publisher_app_id': '{APP}'\n    publisher_verdict_max_age_minutes: 30\n",
+                       f'  "other": {{}}\n  p1_gate: {{publisher_app_id: {APP}, publisher_verdict_max_age_minutes: 30}}\n'):
+            with self.subTest(policy):
+                rc, out = self.gate(policy)
+                self.assertEqual(rc, 1, out)
+                self.assertIn('older than 30 minutes', out)
+
+    def test_an_unparsable_policy_naming_the_app_fails_closed(self):
+        self.assertEqual(self.gate(f'    publisher_app_id: {APP}\n   bad: [\n')[0], 2)
+
+    def test_a_commented_out_key_is_inert(self):
+        self.seed('app', 'success', -500)
+        rc, out = self.gate(f'    # publisher_app_id: {APP}\n')
+        self.assertEqual(rc, 0, out)
 
     def test_inert_without_the_policy_key(self):
         self.seed('app', 'success', -500)

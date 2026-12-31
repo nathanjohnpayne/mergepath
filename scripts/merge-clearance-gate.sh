@@ -207,6 +207,14 @@ fi
 # shellcheck source=lib/dependabot-commit-provenance.sh
 . "$SCRIPT_DIR/lib/dependabot-commit-provenance.sh"
 
+# The one YAML parser for the App check publisher settings (#3070).
+if [ ! -r "$SCRIPT_DIR/lib/feedback-policy-helpers.sh" ]; then
+  echo "ERROR: feedback-policy helper missing: $SCRIPT_DIR/lib/feedback-policy-helpers.sh" >&2
+  exit 2
+fi
+# shellcheck source=lib/feedback-policy-helpers.sh
+. "$SCRIPT_DIR/lib/feedback-policy-helpers.sh"
+
 # --- argument parsing -------------------------------------------------------
 
 # --derive-external-requiredness (#620/#630): QUERY mode. Runs the same
@@ -1025,9 +1033,18 @@ fi
 # App run is only logged: GitHub already blocks on it, and a red here would
 # outlive the first verdict. An unreadable answer is never a pass.
 if [ "$DERIVE_ONLY" != "true" ] && [ "$PHASE_4_DERIVE_ONLY" != "true" ] && [ "$RATE_LIMIT_PROTECTION_ONLY" != "true" ]; then
-  PUBLISHER_APP_ID=$(nested_field codex p1_gate publisher_app_id)
+  # Parsed, not matched by line: a quoted key or a flow mapping must not read as
+  # "no App". A policy that never mentions the key is not parsed at all.
+  PUBLISHER_APP_ID=""
+  if [ -f "$POLICY_CONFIG" ] && grep -q publisher_app_id "$POLICY_CONFIG"; then
+    PUBLISHER_POLICY=$(policy_yaml_to_json "$POLICY_CONFIG") && [ -n "$PUBLISHER_POLICY" ] \
+      || die 2 "$POLICY_CONFIG could not be parsed; codex.p1_gate.publisher_app_id is unknown"
+    PUBLISHER_APP_ID=$(policy_json_field "$PUBLISHER_POLICY" codex.p1_gate.publisher_app_id int) \
+      || die 2 "codex.p1_gate.publisher_app_id must be a positive integer"
+  fi
   if [ -n "$PUBLISHER_APP_ID" ]; then
-    PUBLISHER_MAX_AGE=$(nested_field codex p1_gate publisher_verdict_max_age_minutes)
+    PUBLISHER_MAX_AGE=$(policy_json_field "$PUBLISHER_POLICY" codex.p1_gate.publisher_verdict_max_age_minutes int) \
+      || die 2 "codex.p1_gate.publisher_verdict_max_age_minutes must be a positive integer"
     PUBLISHER_MAX_AGE=${PUBLISHER_MAX_AGE:-90}
     [[ "$PUBLISHER_APP_ID" =~ ^[1-9][0-9]*$ ]] \
       || die 2 "codex.p1_gate.publisher_app_id must be a positive integer; got '$PUBLISHER_APP_ID'"

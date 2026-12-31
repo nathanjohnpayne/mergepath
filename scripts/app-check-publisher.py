@@ -22,7 +22,7 @@ publish environment:
   PUBLISHER_REVISION        the hub commit this code was checked out at
   PASS_EVENT                schedule | repository_dispatch
   NUDGE_REPO, NUDGE_HEAD    optional and UNTRUSTED; they only pick what goes first
-  HUB_READ_TOKEN            hub GITHUB_TOKEN; needed on a rerun only
+  HUB_READ_TOKEN            hub GITHUB_TOKEN; reads the hub's current revision
 
 publish exit status:
   0  every due PR got a verdict from this pass, or is held by one
@@ -360,6 +360,8 @@ class Publisher:
             return 'the PR was retargeted during evaluation'
         if self.policy()[0] != self.policy_sha:
             return "the repository's review policy changed during evaluation"
+        if self.hub_tip() != self.revision:
+            return "the hub's gate code changed during evaluation"
         return None
 
     def verdict(self, pull, identity, duplicates):
@@ -383,12 +385,14 @@ class Publisher:
 
     # ---- pass -----------------------------------------------------------
 
+    def hub_tip(self):
+        return gh([f'repos/{self.hub}/commits/HEAD'], token=self.hub_token).get('sha')
+
     def check_rerun(self):
         """A rerun executes its original revision; an old one must not publish."""
         if self.attempt == '1':
             return
-        tip = gh([f'repos/{self.hub}/commits/HEAD'], token=self.hub_token)
-        if tip.get('sha') != self.revision:
+        if self.hub_tip() != self.revision:
             raise PublishError(f'this is a rerun of {self.revision}, which is no longer the tip of '
                                f'{self.hub}; the next scheduled pass publishes instead')
 

@@ -161,7 +161,9 @@ Repoint the pin first, because that restores merging at once. The old publisher 
 jq '{strict, checks: [.checks[] | {context, app_id}]}' required-checks-before.json | gh api -X PATCH repos/nathanjohnpayne/mergepath/branches/main/protection/required_status_checks --input -
 ```
 
-Then set `APP_CHECK_PUBLISHER_ENABLED` to `false`, and revert the pin PR if it was merged. If you turn the publisher off while the pin still names the App, no health check is posted either: new heads read "Expected", and old greens are refused only once they pass the age limit.
+Then set `APP_CHECK_PUBLISHER_ENABLED` to `false`, and revert the pin PR if it was merged. No later pass runs, so a red App check or a red "App check publisher" health check stays on any head that has one. It no longer blocks the merge on GitHub, but the PR reads `UNSTABLE` and `gh-pr-guard.sh` refuses it. Give each such PR a new head, for example with **Update branch**, and let the old publisher evaluate that head. The rollback is complete when no open PR has a red from the App or the health check on its current head.
+
+If you turn the publisher off while the pin still names the App, no health check is posted either: new heads read "Expected", and old greens are refused only once they pass the age limit.
 
 If the key may have leaked, delete it in the App's settings first, which stops new tokens at once. Tokens already issued last up to an hour. Then store a new key as in step 4.
 
