@@ -123,7 +123,12 @@ if method == 'POST' and m:
     assert len(body['description']) <= 140 and body['state'] in ('error', 'failure', 'pending', 'success'), body
     state['next'] += 1
     row = {**body, 'id': state['next'], 'sha': m[1], 'creator': {'login': app['slug'] + '[bot]'}}
-    state['statuses'].append(row); finish(row)
+    state['statuses'].append(row)
+    if state.pop('open_during_status', None):  # another sweep opens its generation meanwhile
+        state['next'] += 1
+        state['runs'].append({'id': state['next'], 'name': row['context'], 'head_sha': m[1], 'app': app,
+                              'status': 'in_progress', 'conclusion': None, 'check_suite': {'id': 501}})
+    finish(row)
 assert method == 'GET', (method, endpoint)
 if rest == '/pulls': finish(state['pulls'])
 m = re.fullmatch(r'/pulls/(\d+)', rest)
@@ -857,7 +862,7 @@ class OutageStatus(Fixture):
         git('init', '-q')
         git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false',
             'commit', '-q', '--allow-empty', '-m', 'trusted')
-        self.state['tip'] = self.trusted = git('rev-parse', 'HEAD')
+        self.state['tip'] = self.checkout = git('rev-parse', 'HEAD')
         # A native green of the gate, older than the outage, in a suite that counts.
         self.supersede()
         self.state['workflow_runs'].append({
@@ -917,7 +922,7 @@ class OutageStatus(Fixture):
         self.state['tip'] = REV
         self.save()
         self.publish()
-        self.state['tip'] = self.trusted
+        self.state['tip'] = self.checkout
         self.sweep()
         self.assertEqual(self.posted(), ['failure', 'success'])
 
@@ -995,10 +1000,40 @@ class OutageStatus(Fixture):
         self.sweep('', expect=1, prs=f'1\t{HEAD}\n2\t{HEAD2}')
         self.assertEqual((self.posted(), self.posted(HEAD2)), (['failure'], []))
 
-    def sync(self, app, green, expect=0):
+    def generation(self):
+        """Open a Checks-API generation of the gate, as rcg_open does."""
+        self.seed('gha', None, 0, status='in_progress')
+        self.state['runs'][-1].update(name=GATE, external_id='')
+        return self.state['runs'][-1]['id']
+
+    def test_an_overtaken_sweep_cannot_release_a_newer_outage(self):
+        self.status('failure')
+        old, newer = self.generation(), self.generation()
+        self.assertEqual(self.sync('fresh', 'true', generation=old), ['failure'])
+        # The newer one may find the App stale and, with a failure already
+        # standing, post nothing: only its generation shows that it ran.
+        self.assertEqual(self.sync('stale', 'false', generation=newer), ['failure'])
+        self.assertEqual(self.sync('fresh', 'true', generation=old), ['failure'])
+        self.seed('gha', 'success', 0)  # a job-native run is no generation
+        self.state['runs'][-1]['name'] = GATE
+        self.assertEqual(self.sync('fresh', 'true', generation=newer), ['failure', 'success'])
+
+    def test_a_release_overtaken_while_it_is_posted_is_taken_back(self):
+        self.status('failure')
+        self.state['open_during_status'] = True
+        self.assertEqual(self.sync('fresh', 'true'), ['failure', 'success', 'failure'])
+        self.assertEqual(self.sync('fresh', 'true')[-1], 'success')
+        self.status('failure')
+        self.state['fail'] = [['GET', '/check-runs', 0]]
+        self.assertEqual(self.sync('fresh', 'true', expect=1)[-1], 'failure')
+        self.state['fail'] = [['GET', '/check-runs', 1]]  # only the second look fails
+        self.assertEqual(self.sync('fresh', 'true')[-2:], ['success', 'failure'])
+
+    def sync(self, app, green, expect=0, generation=None):
+        mine = self.generation() if generation is None else generation
         self.save()
         done = subprocess.run(['bash', '-c', 'set -euo pipefail; . "$1"; shift; rcg_sync_outage_status "$@"', '_',
-                               str(ROOT / 'scripts/workflow/required-check-generation.sh'), REPO, HEAD, GATE, app, green],
+                               str(ROOT / 'scripts/workflow/required-check-generation.sh'), REPO, HEAD, GATE, app, green, str(mine)],
                               env=self.env(GH_TOKEN='gha'), text=True, capture_output=True)
         self.load()
         self.assertEqual(done.returncode, expect, done.stdout + done.stderr)

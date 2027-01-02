@@ -917,7 +917,9 @@ jobs:
           set -euo pipefail
           . scripts/workflow/required-check-generation.sh
           had_infra_error=0
-          app_verdict_file=$(mktemp)
+          # #3073: where each gate run leaves what it knows of the App verdict.
+          MERGEPATH_GATE_APP_VERDICT_FILE=$(mktemp)
+          export MERGEPATH_GATE_APP_VERDICT_FILE
           while IFS=$'\t' read -r PR head_sha; do
             [ -z "$PR" ] && continue
             echo "::group::Sweep PR #$PR"
@@ -942,9 +944,9 @@ jobs:
               echo "::endgroup::"
               continue
             fi
-            : >"$app_verdict_file"
+            : >"$MERGEPATH_GATE_APP_VERDICT_FILE"
             set +e
-            output=$(MERGEPATH_GATE_APP_VERDICT_FILE="$app_verdict_file" scripts/merge-clearance-gate.sh "$PR" "$REPO" 2>&1)
+            output=$(scripts/merge-clearance-gate.sh "$PR" "$REPO" 2>&1)
             rc=$?
             set -e
             echo "$output"
@@ -997,7 +999,7 @@ jobs:
             # on a head that never had an outage.
             gate_green=false
             [ "$conclusion" != "success" ] || gate_green=true
-            if ! rcg_sync_outage_status "$REPO" "$head_sha" "$CHECK_NAME" "$(cat "$app_verdict_file")" "$gate_green"; then
+            if ! rcg_sync_outage_status "$REPO" "$head_sha" "$CHECK_NAME" "$(cat "$MERGEPATH_GATE_APP_VERDICT_FILE")" "$gate_green" "$generation_id"; then
               echo "::error::Failed to refresh the App outage status for PR #$PR."
               had_infra_error=1
             fi

@@ -132,7 +132,7 @@ A check run created by another GitHub App goes into that App's own suite. No wor
 
 - The single-publisher model. Each repository has one owner of this context's verdict, and one job at a time writes it. The overlap in point 7 is a migration step with a fixed end, not a second ownership model.
 - Option C stays deferred. `Self-Review Required` and `Label Gate` are not folded into this publisher, and the nudge stays as it is.
-- Commit statuses remain a fallback only, because they lose the check output that explains a block. The one use is the outage status of point 5. The sweep is its only writer and uses `GITHUB_TOKEN`, so it works while the App is down. A status cannot be deleted, so once one stands on a head it follows the gate there, and never reads `success` beside a red gate.
+- Commit statuses remain a fallback only, because they lose the check output that explains a block. The one use is the outage status of point 5. The sweep is its only writer and uses `GITHUB_TOKEN`, so it works while the App is down. A status cannot be deleted, so once one stands on a head it follows the gate there, and is not released to `success` while the gate is red. If two sweeps overlap, only the newest evaluation of the head may release it.
 
 ### Relationship to ADR 0004
 

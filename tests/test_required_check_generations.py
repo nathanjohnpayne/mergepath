@@ -754,7 +754,7 @@ rcg_close owner/repo 7 {HEAD} '{CONTEXT}' "$old" success 'old success' clean'''
 
     def test_real_legacy_sweep_and_dispatch_open_before_evaluation(self):
         for filename, job, needle in [
-            ("merge-clearance-gate.yml", "scheduled-sweep", 'scripts/merge-clearance-gate.sh "$PR"'),
+            ("merge-clearance-gate.yml", "scheduled-sweep", "output=$(scripts/merge-clearance-gate.sh"),
             ("merge-clearance-gate.yml", "dispatch-recheck", "output=$(scripts/merge-clearance-gate.sh"),
             ("coderabbit-severity-gate.yml", "scheduled-sweep", "cr_surface_fp()")]:
             with self.subTest(job=job, workflow=filename):

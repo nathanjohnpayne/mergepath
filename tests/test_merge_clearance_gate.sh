@@ -2193,7 +2193,7 @@ mcg22_case K 's{HEAD_SHA: \$\{\{ github.event.pull_request.head.sha \}\}}{HEAD_S
 # #3073 — the sweep's App outage commit status: the scope, the verdict file and
 #     the call each stop both the block and the release when they go missing.
 MCG_TAG='#3073' mcg22_case outage-scope 's{^(\s*)statuses: write}{$1statuses: read # statuses: write}m' fail 'App outage status wired'
-MCG_TAG='#3073' mcg22_case outage-file 's{MERGEPATH_GATE_APP_VERDICT_FILE="\$app_verdict_file" }{}' fail 'App outage status wired'
+MCG_TAG='#3073' mcg22_case outage-file 's{^ *export MERGEPATH_GATE_APP_VERDICT_FILE\n}{}m' fail 'App outage status wired'
 MCG_TAG='#3073' mcg22_case outage-call 's{rcg_sync_outage_status "\$REPO"}{true "\$REPO"}' fail 'App outage status wired'
 # L and M are the two halves of the same assertion, and they fail in OPPOSITE
 # directions — which is why the producer check has to be a conjunction, per

@@ -593,11 +593,11 @@ if [ -f "$WORKFLOW" ]; then
       if [ "$mcg_producer" = scheduled-sweep ] \
          && { ! grep -qE '^[[:space:]]+statuses:[[:space:]]*write[[:space:]]*$' \
                 <<<"$(mcg_submap "$mcg_pblock" permissions)" \
-              || ! mcg_has "$mcg_pblock" 'MERGEPATH_GATE_APP_VERDICT_FILE="$app_verdict_file" scripts/merge-clearance-gate.sh' \
-              || ! mcg_has "$mcg_pblock" 'rcg_sync_outage_status "$REPO" "$head_sha" "$CHECK_NAME" "$(cat "$app_verdict_file")" "$gate_green"'; }; then
+              || ! mcg_has "$mcg_pblock" 'export MERGEPATH_GATE_APP_VERDICT_FILE' \
+              || ! mcg_has "$mcg_pblock" 'rcg_sync_outage_status "$REPO" "$head_sha" "$CHECK_NAME" "$(cat "$MERGEPATH_GATE_APP_VERDICT_FILE")" "$gate_green" "$generation_id"'; }; then
         echo "FAIL: the 'scheduled-sweep' job must keep the App outage status wired"
-        echo "      (#3073): 'statuses: write', MERGEPATH_GATE_APP_VERDICT_FILE on the"
-        echo "      gate call, and rcg_sync_outage_status with that file's word."
+        echo "      (#3073): 'statuses: write', MERGEPATH_GATE_APP_VERDICT_FILE exported"
+        echo "      to the gate, and rcg_sync_outage_status with that file's word."
         FAILED=1
       fi
     done

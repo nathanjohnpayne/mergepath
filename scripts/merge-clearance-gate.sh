@@ -392,7 +392,9 @@ policy_may_name_publisher_app() {
 # Like MERGEPATH_GATE_VERDICT_FILE it changes neither stdout nor the exit code.
 # `unknown` is written before every step that can fail, so a run that dies
 # leaves `unknown` and never an older answer. An empty file means the run died
-# while the checked-out policy does not name the App.
+# while the checked-out (default-branch) policy does not name the App. The pin
+# is one setting for the repository and lands on the default branch, so a
+# release branch that alone names the App is not covered by that first write.
 note_app_verdict() {  # <word>
   [ -n "${MERGEPATH_GATE_APP_VERDICT_FILE:-}" ] || return 0
   printf '%s\n' "$1" 2>/dev/null >"$MERGEPATH_GATE_APP_VERDICT_FILE" || true

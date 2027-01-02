@@ -87,14 +87,36 @@ ${summary:0:59000}"
   [ "$failed" -eq 0 ]
 }
 
+# The newest Checks-API generation of a context on a head. Ids are assigned by
+# the server in opening order; job-native runs carry an external_id.
+rcg_newest_generation() { # repo full-head context; prints a check id
+  local runs
+  runs=$(gh api --paginate --slurp -X GET "repos/$1/commits/$2/check-runs" -f check_name="$3" \
+    -f app_id=15368 -f filter=all -f per_page=100) || return 1
+  jq -er --arg context "$3" '[.[].check_runs[]
+    | select(.app.id == 15368 and .name == $context and ((.external_id // "") == "")) | .id] | max' <<<"$runs"
+}
+
+rcg_post_status() { # repo full-head context state description
+  local reply url="${GITHUB_SERVER_URL:-https://github.com}/$1/actions/runs/${GITHUB_RUN_ID:-}"
+  reply=$(gh api -X POST "repos/$1/statuses/$2" -f state="$4" -f context="$3" -f description="$5" -f target_url="$url") || return 1 # NO_BARE_GH_WRITE_EXEMPT: Actions-only outage status under workflow GITHUB_TOKEN (statuses:write), never interactive author/reviewer PATs.
+  jq -e --arg state "$4" --arg context "$3" \
+    '.state == $state and .context == $context and .creator.login == "github-actions[bot]"' <<<"$reply" >/dev/null || return 1
+  echo "Commit status '$3' on $2 is now $4: $5"
+}
+
 # The outage fallback for the check-publisher App (#3073). A check run posted
 # with GITHUB_TOKEN can join a superseded suite and not count (#1261); a commit
 # status belongs to no suite. GitHub wants a check and a status that share a
 # required name both green, so a `failure` status blocks beside an older green.
 #
-# Only the scheduled sweep calls this, so two writers never race for the newest
-# status. It uses the workflow's GITHUB_TOKEN, never the App, so it keeps
-# working while the App is down.
+# Only the scheduled sweep calls this. It uses the workflow's GITHUB_TOKEN, never
+# the App, so it keeps working while the App is down. Two sweeps can overlap, and
+# the newest status wins whatever it was computed from, so a `success` is fenced
+# by this sweep's own check generation: it is not posted once a newer evaluation
+# of the head has opened, and is taken back if one opened while it was posted. A
+# release lost that way is made by the next sweep. A late `failure` needs no
+# fence; it only waits for the next sweep.
 #
 # app-state is the word merge-clearance-gate.sh left in
 # MERGEPATH_GATE_APP_VERDICT_FILE. gate-green is `true` only when that run
@@ -108,9 +130,9 @@ ${summary:0:59000}"
 # context on a head where no check run counts.
 #
 # Returns 1 when the head may now carry the wrong status; the next sweep retries.
-rcg_sync_outage_status() { # repo full-head context app-state gate-green
-  local repo="$1" head="$2" context="$3" app="$4" green="$5" want="" text="" raw="" standing="" reply url
-  [[ "$head" =~ ^[0-9a-f]{40}$ ]] || return 1
+rcg_sync_outage_status() { # repo full-head context app-state gate-green generation-id
+  local repo="$1" head="$2" context="$3" app="$4" green="$5" id="$6" want="" text="" raw="" standing="" newest
+  [[ "$head" =~ ^[0-9a-f]{40}$ && "$id" =~ ^[1-9][0-9]*$ ]] || return 1
   case "$app" in
     ''|off|none|open|red|fresh) ;;
     stale)
@@ -154,9 +176,16 @@ rcg_sync_outage_status() { # repo full-head context app-state gate-green
     esac
   fi
   [ "${standing% *}" != "$want true" ] || return 0
-  url="${GITHUB_SERVER_URL:-https://github.com}/$repo/actions/runs/${GITHUB_RUN_ID:-}"
-  reply=$(gh api -X POST "repos/$repo/statuses/$head" -f state="$want" -f context="$context" -f description="$text" -f target_url="$url") || return 1 # NO_BARE_GH_WRITE_EXEMPT: Actions-only outage status under workflow GITHUB_TOKEN (statuses:write), never interactive author/reviewer PATs.
-  jq -e --arg state "$want" --arg context "$context" \
-    '.state == $state and .context == $context and .creator.login == "github-actions[bot]"' <<<"$reply" >/dev/null || return 1
-  echo "Commit status '$context' on $head is now $want: $text"
+  if [ "$want" = success ]; then
+    newest=$(rcg_newest_generation "$repo" "$head" "$context") || return 1
+    if [ "$newest" != "$id" ]; then
+      echo "::notice::A newer evaluation of '$context' opened on $head; this sweep leaves the App outage status to the next one."
+      return 0
+    fi
+  fi
+  rcg_post_status "$repo" "$head" "$context" "$want" "$text" || return 1
+  if [ "$want" = success ] && { ! newest=$(rcg_newest_generation "$repo" "$head" "$context") || [ "$newest" != "$id" ]; }; then
+    rcg_post_status "$repo" "$head" "$context" failure \
+      'A newer evaluation opened while this App outage status was being released. The next scheduled sweep decides.' || return 1
+  fi
 }
