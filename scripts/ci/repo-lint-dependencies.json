@@ -54,11 +54,15 @@
       "scripts/resolve-pr-threads.sh"
     ],
     "check_app_check_publisher": [
+      ".github/review-policy.yml",
       ".github/workflows/app-check-publisher.yml",
+      ".github/workflows/merge-clearance-gate.yml",
+      "docs/audits/check-publisher-app-setup.md",
       "scripts/app-check-publisher.py",
       "scripts/merge-clearance-gate.sh",
       "scripts/required-check-suite-eligibility.sh",
       "scripts/lib/check-suite-currency.sh",
+      "scripts/workflow/required-check-generation.sh",
       "tests/test_app_check_publisher.py"
     ],
     "check_audit_canonical_mirrors": [

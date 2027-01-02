@@ -848,6 +848,8 @@ jobs:
       pull-requests: read
       issues: read
       checks: write
+      # #3073: the App check publisher outage status (rcg_sync_outage_status).
+      statuses: write
     steps:
       - name: Checkout repo (default branch — trusted scripts)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -915,6 +917,7 @@ jobs:
           set -euo pipefail
           . scripts/workflow/required-check-generation.sh
           had_infra_error=0
+          app_verdict_file=$(mktemp)
           while IFS=$'\t' read -r PR head_sha; do
             [ -z "$PR" ] && continue
             echo "::group::Sweep PR #$PR"
@@ -939,8 +942,9 @@ jobs:
               echo "::endgroup::"
               continue
             fi
+            : >"$app_verdict_file"
             set +e
-            output=$(scripts/merge-clearance-gate.sh "$PR" "$REPO" 2>&1)
+            output=$(MERGEPATH_GATE_APP_VERDICT_FILE="$app_verdict_file" scripts/merge-clearance-gate.sh "$PR" "$REPO" 2>&1)
             rc=$?
             set -e
             echo "$output"
@@ -983,6 +987,18 @@ jobs:
             # that's an infra error.
             if ! rcg_close "$REPO" "$PR" "$head_sha" "$CHECK_NAME" "$generation_id" "$conclusion" "$check_title" "$summary"; then
               echo "::error::Failed to post check_run for PR #$PR — stale required check not refreshed."
+              had_infra_error=1
+              conclusion="failure"
+            fi
+
+            # #3073: the check_run above can join a superseded suite and not
+            # count. While the App publisher is down, a commit status under the
+            # same name blocks as well, and is released after recovery. No-op
+            # on a head that never had an outage.
+            gate_green=false
+            [ "$conclusion" != "success" ] || gate_green=true
+            if ! rcg_sync_outage_status "$REPO" "$head_sha" "$CHECK_NAME" "$(cat "$app_verdict_file")" "$gate_green"; then
+              echo "::error::Failed to refresh the App outage status for PR #$PR."
               had_infra_error=1
             fi
             echo "::endgroup::"
