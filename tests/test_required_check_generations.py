@@ -626,6 +626,7 @@ elif endpoint.endswith('/pulls'): r=[{'number':n,'head':{'sha':s['head']}} for n
 elif endpoint.endswith('/pulls/7/comments') and s.get('provider_blocked'):
  r=[{'id':2001,'user':{'login':'coderabbitai[bot]'},'commit_id':s['head'],'body':'**⚠️ Potential issue** | **Major**\\nThis pointer can be null.','path':'file.sh','line':1}]
 elif endpoint.endswith(('/comments','/reviews')): r=[]
+elif '/statuses?' in endpoint: r=[[]]
 elif endpoint=='graphql':
  nodes=[{'id':'thread','isResolved':False,'comments':{'nodes':[{'databaseId':2001}],'pageInfo':{'hasNextPage':False,'endCursor':None}}}] if s.get('provider_blocked') else []
  r={'data':{'repository':{'pullRequest':{'reviewThreads':{'nodes':nodes,'pageInfo':{'hasNextPage':False,'endCursor':None}}}}}}

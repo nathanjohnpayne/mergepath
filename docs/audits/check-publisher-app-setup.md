@@ -2,7 +2,7 @@
 
 This is the owner runbook for part 1 of [#3070](https://github.com/nathanjohnpayne/mergepath/issues/3070). The design is [ADR 0003, Amendment 1](../architecture/0003-pr-review-policy-recovery-producer.md#amendment-1-a-dedicated-app-publishes-the-required-check-3070). Every step here is the owner's: an agent creates the App, the environment, a variable or a branch-protection change only when the owner asks it to in so many words, and never handles the private key.
 
-**Status, 2026-12-30:** steps 1 to 4 are done. The App is `mergepath-check-publisher`, App ID 6474938, installed on `mergepath` alone. Step 5 waits for the pull request that adds this document to merge.
+**Status, 2027-01-01:** all five steps are done. The App is `mergepath-check-publisher`, App ID 6474938, installed on `mergepath` alone. The owner turned it on on 2027-01-01, and [Part A](#part-a-shadow-pin-unchanged) is running. The pin still names GitHub Actions for every context, so the App decides no merge yet.
 
 The merged code does nothing until step 5. No consumer repository is touched before the canary passes and the owner says so.
 
@@ -109,13 +109,62 @@ scripts/required-check-suite-eligibility.sh nathanjohnpayne/mergepath <pr>
 | Duplicate run | On a Dependabot PR, add and remove a harmless label twice, so Auto-clear blocking labels runs again on the head | The script reports the context `IGNORED` under the old pin. This is the #1261 stall, reproduced |
 | Rate use | Read the step summary of each publisher run for the same day | See [Rate limit](#rate-limit) |
 
+### Commit status canary, before the pin moves
+
+**Commit status canary:** not run.
+
+When the App is down, its last green still counts. The scheduled sweep of `merge-clearance-gate.yml` then posts a `failure` commit status named "Merge clearance gate" on that head, and a `success` once the App verdict is fresh again and the gate is green. GitHub's documentation says a check and a status that share a required name must both pass. This case proves it on a live PR, under the pins that stand today (every context from GitHub Actions, App 15368). It posts to a live PR, so it runs only on the owner's word, after the pull request that adds the status has merged.
+
+1. Pick an open, same-repository hub PR that nobody needs to merge for an hour. It must be approved, `CLEAN`, and have no auto-merge armed (`gh pr merge <pr> --disable-auto` if it has). Do not merge it or push to it until step 7.
+2. Add and remove a harmless label twice, so that the shared check suite is superseded. Then check the start state. The script must say `PASS` for "Merge clearance gate", and the PR must still be `CLEAN`:
+
+   ```bash
+   scripts/required-check-suite-eligibility.sh nathanjohnpayne/mergepath <pr>
+   ```
+
+   ```bash
+   gh pr view <pr> --repo nathanjohnpayne/mergepath --json mergeStateStatus,headRefOid,autoMergeRequest
+   ```
+
+3. On a scratch branch named `canary/3073-status`, add only this workflow, with the head SHA from step 2, and push it. Do not open a PR from it. The status has to come from `GITHUB_TOKEN`, because a status from a personal token is not from App 15368 and would prove nothing:
+
+   ```yaml
+   name: Canary 3073
+   on:
+     push:
+       branches: [canary/3073-status]
+   permissions:
+     statuses: write
+   jobs:
+     post:
+       runs-on: ubuntu-latest
+       steps:
+         - env:
+             GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+             HEAD: <head SHA from step 2>
+             STATE: failure
+           run: gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state="$STATE" -f context="Merge clearance gate" -f description="Canary for issue 3073, not a review finding"
+   ```
+
+4. **Blocking direction.** Read the PR again. Expected: `mergeStateStatus` is `BLOCKED`, with every check run as it was in step 2. Ask GitHub whether it counts the status as required; expected `"isRequired": true` on the `StatusContext` row, with `"state": "FAILURE"`:
+
+   ```bash
+   gh api graphql -F pr=<pr> -f query='query($pr:Int!){repository(owner:"nathanjohnpayne",name:"mergepath"){pullRequest(number:$pr){mergeStateStatus commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ... on StatusContext{context state isRequired(pullRequestNumber:$pr)} ... on CheckRun{name conclusion databaseId isRequired(pullRequestNumber:$pr)}}}}}}}}}}'
+   ```
+
+5. **Releasing direction.** Wait for the next run of **Merge Clearance Gate** started by `schedule` (every 30 minutes, often late). It finds the status, sees that the gate is green, and posts `success`. Expected: the PR returns to `CLEAN` with no push and no rerun. If no run has released it after 90 minutes, that is a failed canary: push the same workflow with `STATE: success` to free the PR, and record the failure.
+6. Delete the scratch branch.
+7. Put the output of steps 2, 4 and 5 on #3073 with the PR link.
+
+If both directions hold, the pull request that prepares the pin changes the line at the top of this section to `**Commit status canary:** passed on <YYYY-MM-DD>, https://github.com/nathanjohnpayne/mergepath/pull/<pr>`. `tests/test_app_check_publisher.py` fails any policy that sets `publisher_app_id` without that line. If either direction fails, the pin does not move, and the choice of mechanism goes back to the owner.
+
 ### Switching the pin
 
-Only after Part A, and only after [#3073](https://github.com/nathanjohnpayne/mergepath/issues/3073) is solved. Until then an App green that outlives a publisher outage can still satisfy branch protection, and a test fails any PR that sets the policy key below.
+Only after Part A, and only after the [commit status canary](#commit-status-canary-before-the-pin-moves) has passed and is recorded. Until then nothing has shown that an App green which outlives a publisher outage is really blocked, and a test fails any PR that sets the policy key below.
 
 First, an agent prepares and the owner merges one hub PR that:
 
-- sets `codex.p1_gate.publisher_app_id` (and, if wanted, `publisher_verdict_max_age_minutes`, default 90) in `.github/review-policy.yml`, which turns on the outage block in `scripts/merge-clearance-gate.sh`;
+- sets `codex.p1_gate.publisher_app_id` (and, if wanted, `publisher_verdict_max_age_minutes`, default 90, minimum 60) in `.github/review-policy.yml`, which turns on the outage block in `scripts/merge-clearance-gate.sh`;
 - teaches `scripts/audit-branch-protection.sh` and `scripts/lib/merge-queue-protection.sh` the App ID for this one context. Both accept only 15368 today and would report the new pin as drift.
 
 Then save the current settings and repoint that one context. The `PATCH` replaces the whole list, so it is built from the saved copy:
@@ -142,8 +191,8 @@ gh api repos/nathanjohnpayne/mergepath/branches/main/protection/required_status_
 | Old red, new green | On a PR with a real Codex finding, let both go red. Disable the **Required Check Publisher**, **Codex P1 Gate** and relay workflows, disposition the finding, and wait for the App pass. Re-enable them | The App run is green and the script says `PASS`, with the old red still on the head. GitHub shows `UNSTABLE`, not `BLOCKED` |
 | Duplicate run | The Part A method, on a Dependabot PR | The script says `PASS`: the App's suite cannot be superseded |
 | Publisher down, new head | Delete the variable `CHECK_PUBLISHER_CLIENT_ID`, then push or rebase | The context stays unsatisfied, and a red "App check publisher" check names the failed step. Nothing reads green |
-| Publisher down, old green | Leave it down past the age limit on a PR whose App run is green | "Merge clearance gate" goes red: "App check publisher unavailable (not a review finding)" |
-| Repair | Set the variable again | The next pass publishes, the health check goes green, and the merge-clearance gate clears at its next evaluation |
+| Publisher down, old green | Leave it down past the age limit on a PR whose App run is green | At the next scheduled sweep, "Merge clearance gate" goes red as a check ("App check publisher unavailable (not a review finding)") and as a commit status ("App check publisher outage, not a review finding"). GitHub blocks the merge, also on a head whose shared suite is superseded |
+| Repair | Set the variable again | The next pass publishes and the health check goes green. The next scheduled sweep then sets the commit status to `success`, if the gate is green. A "Merge clearance gate" job that failed on a review event during the outage may have to be rerun |
 
 The canary passes when every row has the expected result on a live PR. Retire the old producer, add a consumer to the matrix or start a sync wave only after that, and only on the owner's word.
 
@@ -165,7 +214,7 @@ Then repoint the pin. The command changes only this context and keeps every othe
 gh api repos/nathanjohnpayne/mergepath/branches/main/protection/required_status_checks | jq '{strict, checks: [.checks[] | {context, app_id} | if .context == "Codex P1 unresolved threads" then .app_id = 15368 else . end]}' | gh api -X PATCH repos/nathanjohnpayne/mergepath/branches/main/protection/required_status_checks --input -
 ```
 
-Branch protection now uses the old publisher, but a PR whose current head has a red App or health check is not free yet. Set `APP_CHECK_PUBLISHER_ENABLED` to `false`, and revert the pin PR if it was merged. The variable stops new runs, not one that has already started, so wait until no **App Check Publisher** run is queued or in progress, or cancel it. No later pass runs after that, so a red App check or a red "App check publisher" health check stays on any head that has one. It no longer blocks the merge on GitHub, but the PR reads `UNSTABLE` and `gh-pr-guard.sh` refuses it. Give each such PR a new head, for example with **Update branch**, and let the old publisher evaluate that head. The rollback is complete when no open PR has a red from the App or the health check on its current head.
+Branch protection now uses the old publisher, but a PR whose current head has a red App or health check is not free yet. Set `APP_CHECK_PUBLISHER_ENABLED` to `false`, and revert the pin PR if it was merged. Once the policy no longer names the App, the next scheduled sweep releases every outage status whose gate is green. The variable stops new runs, not one that has already started, so wait until no **App Check Publisher** run is queued or in progress, or cancel it. No later pass runs after that, so a red App check or a red "App check publisher" health check stays on any head that has one. It no longer blocks the merge on GitHub, but the PR reads `UNSTABLE` and `gh-pr-guard.sh` refuses it. Give each such PR a new head, for example with **Update branch**, and let the old publisher evaluate that head. The rollback is complete when no open PR has a red from the App or the health check on its current head.
 
 If you turn the publisher off while the pin still names the App, no health check is posted either: new heads read "Expected", and old greens are reported only once they pass the age limit.
 
@@ -173,7 +222,10 @@ If the key may have leaked, delete it in the App's settings first, which stops n
 
 ## Known limits
 
-- The refusal of an old App green can land in a superseded check suite and not count ([#3073](https://github.com/nathanjohnpayne/mergepath/issues/3073)). This is why the pin must wait.
-- An outage takes time to show. A finding that arrives while the publisher is down can sit behind an App green for up to the age limit.
+- GitHub has not yet been seen to count the outage status ([#3073](https://github.com/nathanjohnpayne/mergepath/issues/3073)). This is why the pin must wait for its canary.
+- An outage takes time to show. A finding that arrives while the publisher is down can sit behind an App green for up to the age limit plus one scheduled sweep: about two hours by default, and longer if GitHub delays the schedule.
+- A commit status cannot be deleted. Once a head has had an outage status, that status follows the gate at each scheduled sweep until the PR gets a new head. If the gate turns green between sweeps, the PR waits for the next one.
+- A released status can be stale until the next scheduled sweep, about 30 minutes or longer if GitHub delays it. Only the sweep writes it, so a gate that turns red in between, for example through `dispatch-recheck`, leaves the earlier `success` standing. The same happens if two sweeps overlap and the older one is killed between posting `success` and its second look. Both need an earlier outage on the same head, and matter only if no check run of that context counts there.
+- If the sweep cannot read the App's verdict, it sets the status to `error` and retries at the next sweep. It never reads as a pass.
 - The "App check publisher" health check covers hub PRs only, because the hub's own token cannot write to a consumer. A consumer gets the merge-clearance gate's reason for an old green, and a missing check for a new head.
 - Whoever holds the key can publish a check on every installed repository. The main-only environment, the single step that reads it and the short-lived tokens limit that. They do not remove it.

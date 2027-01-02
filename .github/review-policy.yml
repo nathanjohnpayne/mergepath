@@ -826,10 +826,13 @@ codex:
   p1_gate:
     enabled: true
     # Set these in the change that pins the context to the check-publisher App
-    # (#3070), never before, and not until #3073 is solved: a test refuses it.
+    # (#3070), never before, and not until the commit status canary in
+    # docs/audits/check-publisher-app-setup.md has passed (#3073): a test
+    # refuses it.
     # While publisher_app_id is absent they do nothing.
     # With it, the merge-clearance gate goes red on an App green older than the
-    # limit, because then nothing is re-evaluating it (publisher outage).
+    # limit, because then nothing is re-evaluating it (publisher outage), and
+    # its scheduled sweep posts that as a commit status too. Minimum 60.
     # publisher_app_id: <App ID>
     # publisher_verdict_max_age_minutes: 90
 

@@ -142,6 +142,8 @@
 # exit code and stdout are byte-identical with or without the variable.
 # Only the event-driven job of merge-clearance-gate.yml reads it, to keep its
 # job-native run non-failing while the Checks-API lineage carries the block.
+# MERGEPATH_GATE_APP_VERDICT_FILE (#3073) works the same way for the scheduled
+# sweep; see note_app_verdict.
 #
 # Design notes:
 #   - Read-only. Only GETs against the GitHub API (plus a read-only
@@ -365,6 +367,37 @@ nested_field() {  # <top_block> <sub_block> <field>
       exit
     }
   ' "$POLICY_CONFIG"
+}
+
+# policy_may_name_publisher_app <policy> -- 1 only when the text proves that no
+# key in it can be publisher_app_id, so a run without the App needs no YAML
+# parser. The name must then appear outside a comment, or be spelled with a \x,
+# \u or \U escape or an escaped line break. YAML 1.1 also breaks lines at a bare
+# CR, U+0085, U+2028 and U+2029, so a backslash before any byte outside
+# printable ASCII counts as one (#3073). NUL bytes (UTF-16) and any error read
+# as "may". The caller parses the policy, and blocks if it cannot.
+policy_may_name_publisher_app() {
+  local rc=0
+  LC_ALL=C tr -d '\000' <"$1" | LC_ALL=C cmp -s - "$1" || return 0
+  LC_ALL=C awk '
+    /^[ \t]*#[ -~\t]*\r?$/ { next }
+    /publisher_app_id/ || /\\([xuU]|[^ -~\t]|$)/ { found = 1 }
+    END { exit !found }' "$1" || rc=$?
+  [ "$rc" -ne 1 ]
+}
+
+# #3073: tell the scheduled sweep what this run knows about the App's verdict,
+# in MERGEPATH_GATE_APP_VERDICT_FILE, as one word:
+#   off | none | open | red | fresh | stale | unknown
+# Like MERGEPATH_GATE_VERDICT_FILE it changes neither stdout nor the exit code.
+# `unknown` is written before every step that can fail, so a run that dies
+# leaves `unknown` and never an older answer. An empty file means the run died
+# while the checked-out (default-branch) policy does not name the App. The pin
+# is one setting for the repository and lands on the default branch, so a
+# release branch that alone names the App is not covered by that first write.
+note_app_verdict() {  # <word>
+  [ -n "${MERGEPATH_GATE_APP_VERDICT_FILE:-}" ] || return 0
+  printf '%s\n' "$1" 2>/dev/null >"$MERGEPATH_GATE_APP_VERDICT_FILE" || true
 }
 
 # --- logging helpers --------------------------------------------------------
@@ -864,6 +897,10 @@ lane_verified() {
 
 log "PR $REPO#$PR_NUMBER — fetching metadata"
 
+if [ "$query_mode_count" -eq 0 ] && [ -f "$CONFIG" ] && policy_may_name_publisher_app "$CONFIG"; then
+  note_app_verdict unknown
+fi
+
 PR_JSON=$(gh api "repos/$REPO/pulls/$PR_NUMBER" 2>&1) \
   || die 2 "failed to fetch PR metadata: $PR_JSON"
 
@@ -1014,18 +1051,6 @@ HAS_EXTERNAL_LABEL=$(echo "$PR_JSON" \
 
 log "HEAD = $HEAD_SHA    author = $PR_AUTHOR    needs-external-review = $HAS_EXTERNAL_LABEL"
 
-# Human-controlled holds precede every clearance exemption (#1277).
-# needs-external-review keeps its existing delegated clearance semantics;
-# the derivation queries answer coverage/applicability, not merge permission.
-if [ "$DERIVE_ONLY" != "true" ] && [ "$PHASE_4_DERIVE_ONLY" != "true" ] && [ "$RATE_LIMIT_PROTECTION_ONLY" != "true" ]; then
-  HOLD_LABELS=$(printf '%s' "$PR_JSON" \
-    | jq -r '.labels[]?.name | select(. != "needs-external-review")' \
-    | mergepath_blocking_labels_csv)
-  if [ -n "$HOLD_LABELS" ]; then
-    block "human-controlled blocking labels present: $HOLD_LABELS. A human must release the hold before merge clearance."
-  fi
-fi
-
 # --- App check publisher outage (#3070) --------------------------------------
 #
 # Once a repository pins "Codex P1 unresolved threads" to the check-publisher
@@ -1034,32 +1059,21 @@ fi
 # This gate runs under another identity, so it can report that verdict as
 # expired, with a reason that cannot be mistaken for a review finding.
 #
-# Reporting is not yet enforcing (#3073): the red a GITHUB_TOKEN writer posts
-# from this verdict can join a superseded suite and not count. The App must not
-# be pinned until that is solved; tests/test_app_check_publisher.py refuses it.
+# The red check run posted from this verdict can join a superseded suite and not
+# count (#1261), so the scheduled sweep also posts it as a commit status, which
+# belongs to no suite (#3073; rcg_sync_outage_status). The state is read before
+# the hold labels are judged, so a held PR reports an outage too.
 #
 # Inert until the policy names the App (codex.p1_gate.publisher_app_id), which
 # the owner sets in the change that switches the pin. A missing or incomplete
 # App run is only logged: GitHub already blocks on it, and a red here would
 # outlive the first verdict. An unreadable answer is never a pass.
 
-# policy_may_name_publisher_app <policy> -- 1 only when the text proves that no
-# key in it can be publisher_app_id, so a run without the App needs no YAML
-# parser. The name must then appear outside a comment, or be spelled with a \x,
-# \u or \U escape or an escaped line break. NUL bytes (UTF-16) and any error
-# read as "may". The caller parses the policy, and blocks if it cannot.
-policy_may_name_publisher_app() {
-  local rc=0
-  LC_ALL=C tr -d '\000' <"$1" | LC_ALL=C cmp -s - "$1" || return 0
-  LC_ALL=C awk '
-    /^[ \t]*#[ -~\t]*\r?$/ { next }
-    /publisher_app_id/ || /\\([xuU]|\r?$)/ { found = 1 }
-    END { exit !found }' "$1" || rc=$?
-  [ "$rc" -ne 1 ]
-}
 if [ "$DERIVE_ONLY" != "true" ] && [ "$PHASE_4_DERIVE_ONLY" != "true" ] && [ "$RATE_LIMIT_PROTECTION_ONLY" != "true" ]; then
   PUBLISHER_APP_ID=""
+  PUBLISHER_STATE=off
   if [ -f "$POLICY_CONFIG" ] && policy_may_name_publisher_app "$POLICY_CONFIG"; then
+    note_app_verdict unknown
     PUBLISHER_POLICY=$(policy_yaml_to_json "$POLICY_CONFIG") && [ -n "$PUBLISHER_POLICY" ] \
       || die 2 "$POLICY_CONFIG could not be parsed; codex.p1_gate.publisher_app_id is unknown"
     PUBLISHER_APP_ID=$(policy_json_field "$PUBLISHER_POLICY" codex.p1_gate.publisher_app_id int) \
@@ -1077,6 +1091,11 @@ if [ "$DERIVE_ONLY" != "true" ] && [ "$PHASE_4_DERIVE_ONLY" != "true" ] && [ "$R
       || die 2 "codex.p1_gate.publisher_app_id must be a positive integer; got '$PUBLISHER_APP_ID'"
     [[ "$PUBLISHER_MAX_AGE" =~ ^[1-9][0-9]{0,4}$ ]] \
       || die 2 "codex.p1_gate.publisher_verdict_max_age_minutes must be a positive integer; got '$PUBLISHER_MAX_AGE'"
+    # The publisher renews a green after 30 minutes, on a pass every 10 minutes
+    # that GitHub may start late. A shorter limit would report a healthy
+    # publisher as down (#3073).
+    [ "$PUBLISHER_MAX_AGE" -ge 60 ] \
+      || die 2 "codex.p1_gate.publisher_verdict_max_age_minutes must be at least 60; got '$PUBLISHER_MAX_AGE'"
     PUBLISHER_RUNS=$(gh api --paginate --slurp \
       "repos/$REPO/commits/$HEAD_SHA/check-runs?check_name=Codex%20P1%20unresolved%20threads&app_id=$PUBLISHER_APP_ID&filter=all&per_page=100" 2>/dev/null) \
       || die 2 "App check publisher state unknown: could not read app $PUBLISHER_APP_ID's check runs on $HEAD_SHA"
@@ -1093,9 +1112,22 @@ if [ "$DERIVE_ONLY" != "true" ] && [ "$PHASE_4_DERIVE_ONLY" != "true" ] && [ "$R
         else "fresh" end' <<<"$PUBLISHER_RUNS" 2>/dev/null) \
       || die 2 "App check publisher state unknown: app $PUBLISHER_APP_ID's check runs on $HEAD_SHA have an unexpected shape"
     log "App check publisher verdict on HEAD: $PUBLISHER_STATE (app $PUBLISHER_APP_ID, limit ${PUBLISHER_MAX_AGE}m)"
-    if [ "$PUBLISHER_STATE" = "stale" ]; then
-      block "App check publisher unavailable (not a review finding): its newest \"Codex P1 unresolved threads\" verdict on $HEAD_SHA is older than $PUBLISHER_MAX_AGE minutes, so nothing is re-evaluating it. Repair the publisher, or roll the pin back (#3070)."
-    fi
+  fi
+  note_app_verdict "$PUBLISHER_STATE"
+fi
+
+# Human-controlled holds precede every clearance exemption (#1277).
+# needs-external-review keeps its existing delegated clearance semantics;
+# the derivation queries answer coverage/applicability, not merge permission.
+if [ "$DERIVE_ONLY" != "true" ] && [ "$PHASE_4_DERIVE_ONLY" != "true" ] && [ "$RATE_LIMIT_PROTECTION_ONLY" != "true" ]; then
+  HOLD_LABELS=$(printf '%s' "$PR_JSON" \
+    | jq -r '.labels[]?.name | select(. != "needs-external-review")' \
+    | mergepath_blocking_labels_csv)
+  if [ -n "$HOLD_LABELS" ]; then
+    block "human-controlled blocking labels present: $HOLD_LABELS. A human must release the hold before merge clearance."
+  fi
+  if [ "$PUBLISHER_STATE" = "stale" ]; then
+    block "App check publisher unavailable (not a review finding): its newest \"Codex P1 unresolved threads\" verdict on $HEAD_SHA is older than $PUBLISHER_MAX_AGE minutes, so nothing is re-evaluating it. Repair the publisher, or roll the pin back (#3070)."
   fi
 fi
 

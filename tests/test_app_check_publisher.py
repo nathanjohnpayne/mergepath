@@ -7,7 +7,8 @@ the head, and an App's check run gets that App's own suite. The merge answer is
 read by the shipped scripts/required-check-suite-eligibility.sh, not by this
 file, so a verdict here means what it means on a live PR. The gate scripts the
 publisher drives are stubs (they have their own suites); the publisher, the
-eligibility script and merge-clearance-gate.sh are the real ones.
+eligibility script, merge-clearance-gate.sh and its scheduled sweep step are the
+real ones.
 """
 
 import datetime as dt
@@ -20,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -30,12 +32,16 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / '.github/workflows/app-check-publisher.yml'
+GATE_WORKFLOW = ROOT / '.github/workflows/merge-clearance-gate.yml'
+RUNBOOK = ROOT / 'docs/audits/check-publisher-app-setup.md'
 CONTEXT = 'Codex P1 unresolved threads'
+GATE = 'Merge clearance gate'
 REPO = 'acme/hub'
 APP, ACTIONS = 424242, 15368
 HEAD, HEAD2, REV = 'a' * 40, 'b' * 40, 'c' * 40
 MAIN, NEXT, RELEASE = 'e' * 40, 'f' * 40, '1' * 40  # tips of target branches
 POLICY = 'codex:\n  p1_gate:\n    enabled: true\n'
+PINNED = f'    publisher_app_id: {APP}\n'  # what the pin switch adds to p1_gate
 
 FAKE_GH = r'''#!/usr/bin/env python3
 import fcntl, json, os, re, subprocess, sys
@@ -58,6 +64,13 @@ while argv:
     elif a == '--paginate': pass
     elif a.startswith('-'): sys.exit('fake gh: unknown flag ' + a)
     else: endpoint = a
+if method != 'GET' and body is None:
+    body = {}
+    for k, v in fields.items():
+        outer, _, inner = k.partition('[')
+        if inner: body.setdefault(outer, {})[inner.rstrip(']')] = v
+        else: body[k] = v
+    fields = {}
 parts = urlsplit(endpoint)
 fields = {**dict(parse_qsl(parts.query)), **fields}
 endpoint = parts.path
@@ -102,11 +115,26 @@ m = re.fullmatch(r'/check-runs/(\d+)', rest)
 if method == 'PATCH' and m:
     run = next(r for r in state['runs'] if r['id'] == int(m[1]))
     if run['app']['id'] != app['id']: finish('Invalid app_id (HTTP 403)', 1)
-    run.update(body); finish(run)
+    run.update(body)
+    if run['status'] == 'completed' and not run.get('completed_at'): run['completed_at'] = state['now']
+    finish(run)
+m = re.fullmatch(r'/statuses/([0-9a-f]{40})', rest)
+if method == 'POST' and m:
+    assert len(body['description']) <= 140 and body['state'] in ('error', 'failure', 'pending', 'success'), body
+    state['next'] += 1
+    row = {**body, 'id': state['next'], 'sha': m[1], 'creator': {'login': app['slug'] + '[bot]'}}
+    state['statuses'].append(row)
+    if state.pop('open_during_status', None):  # another sweep opens its generation meanwhile
+        state['next'] += 1
+        state['runs'].append({'id': state['next'], 'name': row['context'], 'head_sha': m[1], 'app': app,
+                              'status': 'in_progress', 'conclusion': None, 'check_suite': {'id': 501}})
+    finish(row)
 assert method == 'GET', (method, endpoint)
 if rest == '/pulls': finish(state['pulls'])
 m = re.fullmatch(r'/pulls/(\d+)', rest)
 if m: finish(next(p for p in state['pulls'] if p['number'] == int(m[1])))
+m = re.fullmatch(r'/check-runs/(\d+)', rest)
+if m: finish(next(r for r in state['runs'] if r['id'] == int(m[1])))
 if re.fullmatch(r'/pulls/\d+/(reviews|files|commits)', rest) or re.fullmatch(r'/issues/\d+/comments', rest): finish([])
 m = re.fullmatch(r'/commits/([0-9a-f]{40})/check-runs', rest)
 if m:
@@ -120,7 +148,8 @@ if m:
             if key not in newest or newest[key]['id'] < r['id']: newest[key] = r
         rows = list(newest.values())
     finish({'total_count': len(rows), 'check_runs': rows})
-if re.fullmatch(r'/commits/[0-9a-f]{40}/statuses', rest): finish([])
+m = re.fullmatch(r'/commits/([0-9a-f]{40})/statuses', rest)
+if m: finish([x for x in reversed(state['statuses']) if x['sha'] == m[1]])
 if rest == '/commits/HEAD': finish({'sha': state['tip']})
 if rest == '/branches/main': finish({'protected': True, 'protection': {'required_status_checks': {
     'contexts': [c['context'] for c in state['checks']], 'checks': state['checks']}}})
@@ -183,6 +212,7 @@ class Fixture(unittest.TestCase):
         self.set(relay='0 []', gate='0')
         self.state = {
             'repo': REPO, 'log': [], 'used': 0, 'remaining': 4000, 'next': 1000, 'fail': [], 'runs': [],
+            'statuses': [], 'now': at(0),
             # A branch tip, and the policy in each commit (None: the file is absent).
             'branches': {'main': MAIN}, 'policies': {MAIN: POLICY},
             'tip': REV, 'jobs': [],
@@ -245,7 +275,7 @@ class Fixture(unittest.TestCase):
         return self.state['next']
 
     def env(self, **extra):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(('GH_', 'GITHUB_', 'OP_'))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('GH_', 'GITHUB_', 'GIT_', 'OP_'))}
         return {**env, 'PATH': f'{self.tmp}/bin:{os.environ["PATH"]}', 'FAKE_STATE': str(self.tmp / 'state.json'),
                 'STUB_DIR': str(self.stub), 'APP_CHECK_PUBLISHER_RETRY_SCALE': '0', 'GH_TOKEN': 'app', **extra}
 
@@ -257,6 +287,17 @@ class Fixture(unittest.TestCase):
         self.assertEqual(done.returncode, expect, done.stdout + done.stderr)
         self.load()
         return done.stdout
+
+    def gate_policy(self, policy):
+        """A checkout for the real gate, whose p1_gate block also holds `policy`."""
+        work = self.tmp / 'gate'
+        (work / '.github').mkdir(parents=True, exist_ok=True)
+        (work / '.github/review-policy.yml').write_bytes((
+            'external_review_threshold: 300\navailable_reviewers:\n  - r1\ncodex:\n  p1_gate:\n    enabled: true\n'
+            + policy + 'dependabot:\n  reviewer_gate:\n    enabled: false\n').encode())
+        self.state['pulls'][0]['user']['login'] = 'octo-author'
+        self.save()
+        return work
 
     def app_runs(self, head=HEAD):
         return [r for r in self.state['runs'] if r['app']['id'] == APP and r['head_sha'] == head]
@@ -685,20 +726,16 @@ class ClearanceGate(Fixture):
         for raw, expected in ((b'a: 1\n', False), (b'  # publisher_app_id: 5\r\n', False), (b"a: '\\d\\.'\n", False),
                               (b'a: 1 # publisher_app_id\n', True), (b'# c\rpublisher_app_id: 5\n', True),
                               (b'"publisher_\\\r\n  app_id": 5\n', True), (b'"\\U0000005f": 5\n', True),
+                              *((f'"publisher_\\{end}  app_id": 5\n'.encode(), True)
+                                for end in ('\r', '\x85', '\u2028', '\u2029')),
                               ('publisher_app_id: 5\n'.encode('utf-16'), True),
                               ('# c\u2028publisher_app_id: 5\n'.encode(), True)):
             with self.subTest(raw):
                 policy.write_bytes(raw)
                 self.assertEqual(may(), expected)
 
-    def gate(self, policy=f'    publisher_app_id: {APP}\n', *args):
-        work = self.tmp / 'gate'
-        (work / '.github').mkdir(parents=True, exist_ok=True)
-        (work / '.github/review-policy.yml').write_text(
-            'external_review_threshold: 300\navailable_reviewers:\n  - r1\ncodex:\n  p1_gate:\n    enabled: true\n'
-            + policy + 'dependabot:\n  reviewer_gate:\n    enabled: false\n')
-        self.state['pulls'][0]['user']['login'] = 'octo-author'
-        self.save()
+    def gate(self, policy=PINNED, *args):
+        work = self.gate_policy(policy)
         done = subprocess.run(['bash', str(ROOT / 'scripts/merge-clearance-gate.sh'), *args, '1', REPO],
                               cwd=work, env=self.env(), text=True, capture_output=True)
         self.load()
@@ -709,28 +746,6 @@ class ClearanceGate(Fixture):
         rc, out = self.gate()
         self.assertEqual(rc, 1, out)
         self.assertIn('BLOCKED — App check publisher unavailable (not a review finding)', out)
-
-    def test_known_gap_an_expired_green_can_still_merge(self):
-        """#3073: why the App must not be pinned yet. The gate refuses the old
-        green, but its red joins a superseded suite and an older native green
-        still counts. Replace this test with the fix."""
-        self.supersede()
-        self.seed('app', 'success', -91)
-        self.assertEqual(self.gate()[0], 1)
-        name = 'Merge clearance gate'
-        self.seed('gha', 'failure', -1)
-        self.state['runs'][-1]['name'] = name
-        self.state['workflow_runs'].append({
-            **self.state['workflow_runs'][0], 'id': 13, 'workflow_id': 6, 'check_suite_id': 503, 'name': 'Merge Clearance Gate'})
-        self.seed('gha', 'success', -100)
-        self.state['runs'][-1].update(name=name, check_suite={'id': 503})
-        self.state['checks'] = [{'context': CONTEXT, 'app_id': APP}, {'context': name, 'app_id': ACTIONS}]
-        self.save()
-        done = subprocess.run(['bash', str(ROOT / 'scripts/required-check-suite-eligibility.sh'), REPO, '1'],
-                              env=self.env(), text=True, capture_output=True)
-        self.assertRegex(done.stdout, rf'PASS +{CONTEXT}')
-        self.assertRegex(done.stdout, rf'PASS +{name}')
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     def test_states_that_do_not_block_here(self):
         original = json.loads(json.dumps(self.state))
@@ -774,15 +789,15 @@ class ClearanceGate(Fixture):
                 self.assertEqual(self.gate(policy)[0], 2)
 
     def test_quoted_and_flow_style_settings_are_read(self):
-        self.seed('app', 'success', -31)
-        for policy in (f'    "publisher_app_id": {APP}\n    "publisher_verdict_max_age_minutes": 30\n',
-                       f"    'publisher_app_id': '{APP}'\n    publisher_verdict_max_age_minutes: 30\n",
-                       f'    "publisher\\u005fapp_id": {APP}\n    publisher_verdict_max_age_minutes: 30\n',
-                       f'  "other": {{}}\n  p1_gate: {{publisher_app_id: {APP}, publisher_verdict_max_age_minutes: 30}}\n'):
+        self.seed('app', 'success', -61)
+        for policy in (f'    "publisher_app_id": {APP}\n    "publisher_verdict_max_age_minutes": 60\n',
+                       f"    'publisher_app_id': '{APP}'\n    publisher_verdict_max_age_minutes: 60\n",
+                       f'    "publisher\\u005fapp_id": {APP}\n    publisher_verdict_max_age_minutes: 60\n',
+                       f'  "other": {{}}\n  p1_gate: {{publisher_app_id: {APP}, publisher_verdict_max_age_minutes: 60}}\n'):
             with self.subTest(policy):
                 rc, out = self.gate(policy)
                 self.assertEqual(rc, 1, out)
-                self.assertIn('older than 30 minutes', out)
+                self.assertIn('older than 60 minutes', out)
 
     def test_an_unparsable_policy_naming_the_app_fails_closed(self):
         self.assertEqual(self.gate(f'    publisher_app_id: {APP}\n   bad: [\n')[0], 2)
@@ -800,8 +815,278 @@ class ClearanceGate(Fixture):
         self.assertFalse([row for row in self.state['log'] if 'check-runs' in row[1]])
 
     def test_the_limit_is_configurable(self):
-        self.seed('app', 'success', -31)
-        self.assertEqual(self.gate(f'    publisher_app_id: {APP}\n    publisher_verdict_max_age_minutes: 30\n')[0], 1)
+        self.seed('app', 'success', -61)
+        self.assertEqual(self.gate(PINNED)[0], 0)
+        self.assertEqual(self.gate(PINNED + '    publisher_verdict_max_age_minutes: 60\n')[0], 1)
+
+    def test_the_limit_leaves_a_healthy_publisher_room(self):
+        self.seed('app', 'success')
+        rc, out = self.gate(PINNED + '    publisher_verdict_max_age_minutes: 59\n')
+        self.assertEqual(rc, 2, out)
+        self.assertIn('must be at least 60', out)
+        # Refresh age, plus one pass interval, one late start and the pass itself.
+        refresh = int(re.search(r'^MAX_AGE_SECONDS = (\d+)$', self.publisher.read_text(), re.M)[1]) // 60
+        minutes = [int(m) for m in re.search(r"cron: [\"']([\d,]+) \* \* \* \*", WORKFLOW.read_text())[1].split(',')]
+        gap = max((b - a) % 60 for a, b in zip(minutes, minutes[1:] + minutes[:1]))
+        self.assertGreaterEqual(60, refresh + 3 * gap)
+
+    def test_an_escaped_line_break_cannot_hide_the_key(self):
+        """A parser that folds the break reads the key; one that does not must refuse."""
+        self.seed('app', 'success', -91)
+        for end in ('\r', '\u2028'):
+            with self.subTest(repr(end)):
+                rc, out = self.gate(f'    "publisher_\\{end}app_id": {APP}\n')
+                self.assertNotEqual(rc, 0, out)
+                self.assertRegex(out, 'publisher unavailable|publisher_app_id is unknown|is configured is unknown')
+
+
+class OutageStatus(Fixture):
+    """The commit status that blocks while the App is down (#3073).
+
+    The real scheduled-sweep step runs here, with GITHUB_TOKEN and no App
+    credential, on the #1261 shape: its check runs join a superseded suite."""
+
+    def setUp(self):
+        super().setUp()
+        text = GATE_WORKFLOW.read_text()
+        job = re.search(r'^  scheduled-sweep:\n(.*?)^  \S', text, re.M | re.S)[1]
+        self.step = textwrap.dedent(re.search(
+            r'- name: Re-evaluate gate per PR and post check_run\n.*?\n        run: \|\n(.*)', job, re.S)[1])
+        work = self.tmp / 'gate'
+        work.mkdir()
+        (work / 'scripts').symlink_to(ROOT / 'scripts')
+        def git(*args):
+            # env() drops an inherited GIT_DIR, which would aim `git init` at the real repository.
+            return subprocess.run(['git', '-C', str(work), *args], env=self.env(), check=True, text=True,
+                                  capture_output=True).stdout.strip()
+        git('init', '-q')
+        git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false',
+            'commit', '-q', '--allow-empty', '-m', 'trusted')
+        self.state['tip'] = self.checkout = git('rev-parse', 'HEAD')
+        # A native green of the gate, older than the outage, in a suite that counts.
+        self.supersede()
+        self.state['workflow_runs'].append({
+            **self.state['workflow_runs'][0], 'id': 13, 'workflow_id': 6, 'check_suite_id': 503, 'name': GATE})
+        self.seed('gha', 'success', -100)
+        self.state['runs'][-1].update(name=GATE, check_suite={'id': 503})
+
+    def sweep(self, policy=PINNED, expect=0, prs=f'1\t{HEAD}'):
+        work = self.gate_policy(policy)
+        env = self.env(GH_TOKEN='gha', REPO=REPO, PRS=prs, CHECK_NAME=GATE, GITHUB_RUN_ID='88')
+        done = subprocess.run(['bash', '-e', '-c', self.step], cwd=work, env=env, text=True, capture_output=True)
+        self.load()
+        self.assertEqual(done.returncode, expect, done.stdout + done.stderr)
+        return done.stdout
+
+    def posted(self, head=HEAD):
+        return [x['state'] for x in self.state['statuses']
+                if x['sha'] == head and x['creator'] and x['creator']['login'] == 'github-actions[bot]']
+
+    def recover(self):
+        self.seed('app', 'success', -1)
+
+    def merge(self):
+        """Both required contexts as the shipped eligibility script reads them."""
+        self.state['checks'] = [{'context': CONTEXT, 'app_id': APP}, {'context': GATE, 'app_id': ACTIONS}]
+        self.save()
+        done = subprocess.run(['bash', str(ROOT / 'scripts/required-check-suite-eligibility.sh'), REPO, '1'],
+                              env=self.env(), text=True, capture_output=True)
+        words = dict((name, word) for word, name in re.findall(rf'^  (\S+) +({CONTEXT}|{GATE})', done.stdout, re.M))
+        self.assertEqual(done.returncode == 0, set(words.values()) == {'PASS'}, done.stdout + done.stderr)
+        return words[CONTEXT], words[GATE]
+
+    def test_an_expired_green_blocks_until_the_app_recovers(self):
+        self.seed('app', 'success', -91)
+        self.assertEqual(self.merge(), ('PASS', 'PASS'))  # the gap: both old greens count
+        self.sweep()
+        self.assertEqual(self.posted(), ['failure'])
+        self.assertIn('not a review finding', self.state['statuses'][0]['description'])
+        self.assertEqual(self.state['statuses'][0]['context'], GATE)
+        # The red check run alone changes nothing; the status is what blocks.
+        self.assertEqual(self.merge(), ('PASS', 'UNKNOWN'))
+        status = self.state['statuses'].pop()
+        self.assertEqual(self.merge(), ('PASS', 'PASS'))
+        self.state['statuses'].append(status)
+        self.sweep()
+        self.assertEqual(self.posted(), ['failure'])  # not repeated
+        self.recover()
+        self.sweep()
+        self.assertEqual(self.posted(), ['failure', 'success'])
+        self.assertEqual(self.merge(), ('PASS', 'PASS'))
+        self.sweep()
+        self.assertEqual(self.posted(), ['failure', 'success'])
+
+    def test_the_real_publisher_s_next_pass_ends_the_outage(self):
+        self.seed('app', 'success', -91)
+        self.sweep()
+        self.state['tip'] = REV
+        self.save()
+        self.publish()
+        self.state['tip'] = self.checkout
+        self.sweep()
+        self.assertEqual(self.posted(), ['failure', 'success'])
+
+    def test_a_repository_without_the_app_gets_no_status(self):
+        self.seed('app', 'success', -500)
+        self.sweep('')
+        self.state['fail'] = [['GET', '/statuses', 0]]
+        self.assertIn('::warning::', self.sweep(''))
+        self.state['fail'] = [['GET', '/pulls/1$', 0]]  # the gate itself dies
+        self.sweep('', expect=1)
+        self.assertEqual(self.state['statuses'], [])
+
+    def test_an_unreadable_verdict_blocks_and_is_released(self):
+        self.recover()
+        for path in ('/commits/a+/check-runs', '/pulls/1$'):
+            with self.subTest(path):
+                self.state['statuses'] = []
+                self.state['fail'] = [['GET', path, 0]]
+                self.sweep(expect=1)
+                self.assertEqual(self.posted(), ['error'])
+                self.state['fail'] = []
+                self.assertEqual(self.merge(), ('PASS', 'UNKNOWN'))
+                self.sweep()
+                self.assertEqual(self.posted(), ['error', 'success'])
+
+    def test_a_held_pr_reports_the_outage_and_a_standing_status_follows_the_gate(self):
+        held = [{'name': 'human-hold'}]
+        self.seed('app', 'success', -91)
+        self.state['pulls'][0]['labels'] = held
+        self.assertIn('human-controlled blocking labels', self.sweep())
+        self.assertEqual(self.posted(), ['failure'])
+        self.recover()
+        self.sweep()  # recovered, but still held: a success could stand in for the gate
+        self.assertEqual(self.posted(), ['failure'])
+        self.state['pulls'][0]['labels'] = []
+        self.sweep()
+        self.state['pulls'][0]['labels'] = held
+        self.sweep()
+        self.assertEqual(self.posted(), ['failure', 'success', 'failure'])
+        self.assertIn('The gate is red', self.state['statuses'][-1]['description'])
+
+    def test_a_rollback_releases_the_status(self):
+        self.seed('app', 'success', -91)
+        self.sweep()
+        self.sweep('')
+        self.assertEqual(self.posted(), ['failure', 'success'])
+
+    def test_a_pass_that_was_not_published_releases_nothing(self):
+        self.seed('app', 'success', -91)
+        self.sweep()
+        self.recover()
+        self.state['tip'] = REV  # the trusted code moved under this sweep
+        self.sweep(expect=1)
+        self.assertEqual(self.posted(), ['failure'])
+
+    def test_a_new_head_starts_without_a_status_and_waits_for_the_app(self):
+        self.seed('app', 'success', -91)
+        self.sweep()
+        self.state['pulls'][0]['head']['sha'] = HEAD2
+        self.state['workflow_runs'].append({**self.state['workflow_runs'][0], 'id': 21, 'check_suite_id': 601, 'head_sha': HEAD2})
+        self.sweep(prs=f'1\t{HEAD2}')
+        self.assertEqual(self.posted(HEAD2), [])
+        self.assertEqual(self.merge()[0], 'EXPECTED')
+
+    def test_one_pr_s_outage_is_not_another_s(self):
+        """PR 1 targets a branch whose policy names the App; the default branch's
+        does not, and PR 2's gate run dies before it can say so."""
+        self.seed('app', 'success', -91)
+        self.state['pulls'][0]['base'].update(ref='release', sha=RELEASE)
+        self.state['branches']['release'] = RELEASE
+        self.state['policies'][RELEASE] = POLICY + PINNED
+        self.state['pulls'].append(self.pull(2, HEAD2))
+        self.state['workflow_runs'].append({**self.state['workflow_runs'][0], 'id': 21, 'check_suite_id': 601, 'head_sha': HEAD2})
+        self.state['fail'] = [['GET', '/pulls/2$', 0]]
+        self.sweep('', expect=1, prs=f'1\t{HEAD}\n2\t{HEAD2}')
+        self.assertEqual((self.posted(), self.posted(HEAD2)), (['failure'], []))
+
+    def generation(self):
+        """Open a Checks-API generation of the gate, as rcg_open does."""
+        self.seed('gha', None, 0, status='in_progress')
+        self.state['runs'][-1].update(name=GATE, external_id='')
+        return self.state['runs'][-1]['id']
+
+    def test_an_overtaken_sweep_cannot_release_a_newer_outage(self):
+        self.status('failure')
+        old, newer = self.generation(), self.generation()
+        self.assertEqual(self.sync('fresh', 'true', generation=old), ['failure'])
+        # The newer one may find the App stale and, with a failure already
+        # standing, post nothing: only its generation shows that it ran.
+        self.assertEqual(self.sync('stale', 'false', generation=newer), ['failure'])
+        self.assertEqual(self.sync('fresh', 'true', generation=old), ['failure'])
+        self.seed('gha', 'success', 0)  # a job-native run is no generation
+        self.state['runs'][-1]['name'] = GATE
+        self.assertEqual(self.sync('fresh', 'true', generation=newer), ['failure', 'success'])
+
+    def test_a_release_overtaken_while_it_is_posted_is_taken_back(self):
+        self.status('failure')
+        self.state['open_during_status'] = True
+        self.assertEqual(self.sync('fresh', 'true'), ['failure', 'success', 'failure'])
+        self.assertEqual(self.sync('fresh', 'true')[-1], 'success')
+        self.status('failure')
+        self.state['fail'] = [['GET', '/check-runs', 0]]
+        self.assertEqual(self.sync('fresh', 'true', expect=1)[-1], 'failure')
+        self.state['fail'] = [['GET', '/check-runs', 1]]  # only the second look fails
+        self.assertEqual(self.sync('fresh', 'true')[-2:], ['success', 'failure'])
+
+    def sync(self, app, green, expect=0, generation=None):
+        mine = self.generation() if generation is None else generation
+        self.save()
+        done = subprocess.run(['bash', '-c', 'set -euo pipefail; . "$1"; shift; rcg_sync_outage_status "$@"', '_',
+                               str(ROOT / 'scripts/workflow/required-check-generation.sh'), REPO, HEAD, GATE, app, green, str(mine)],
+                              env=self.env(GH_TOKEN='gha'), text=True, capture_output=True)
+        self.load()
+        self.assertEqual(done.returncode, expect, done.stdout + done.stderr)
+        return self.posted()
+
+    def status(self, state, login='github-actions[bot]', context=GATE):
+        self.state['next'] += 1
+        self.state['statuses'].append({'id': self.state['next'], 'sha': HEAD, 'state': state, 'context': context,
+                                       'creator': {'login': login} if login else None})
+
+    def test_every_state_with_and_without_a_standing_status(self):
+        for app, green, fresh_head, after_failure in (
+                ('stale', 'true', ['failure'], ['failure']), ('stale', 'false', ['failure'], ['failure']),
+                ('unknown', 'false', ['error'], ['failure', 'error']), ('garbled', 'true', ['error'], ['failure', 'error']),
+                ('fresh', 'true', [], ['failure', 'success']), ('fresh', 'false', [], ['failure']),
+                ('off', 'true', [], ['failure', 'success']), ('off', 'false', [], ['failure']),
+                ('none', 'true', [], ['failure']), ('open', 'true', [], ['failure']), ('red', 'true', [], ['failure']),
+                ('', 'false', [], ['failure'])):
+            with self.subTest(app, green=green):
+                self.state['statuses'] = []
+                self.assertEqual(self.sync(app, green), fresh_head)
+                self.state['statuses'] = []
+                self.status('failure')
+                self.assertEqual(self.sync(app, green), after_failure)
+
+    def test_another_writer_s_status_neither_counts_nor_wins(self):
+        for login in ('someone', None):
+            with self.subTest(login):
+                self.state['statuses'] = []
+                self.status('failure', login)
+                self.assertEqual(self.sync('fresh', 'true'), [])  # not ours to release
+                self.status('success', login)
+                self.assertEqual(self.sync('stale', 'false'), ['failure'])
+                self.status('success', login, GATE.upper())  # contexts ignore case
+                self.assertEqual(self.sync('stale', 'false'), ['failure', 'failure'])
+        self.state['statuses'] = []
+        self.status('failure', context='Something else')
+        self.assertEqual(len(self.sync('fresh', 'true')), 1)
+
+    def test_a_failed_status_call_is_reported(self):
+        self.status('failure')
+        self.state['fail'] = [['GET', '/statuses', 0]]
+        self.assertEqual(self.sync('fresh', 'true', expect=1), ['failure'])  # may need a release
+        self.assertEqual(self.sync('stale', 'false'), ['failure', 'failure'])  # block without knowing
+        self.state['fail'] = [['POST', '/statuses', 0]]
+        self.sync('fresh', 'true', expect=1)
+
+    def test_only_the_sweep_writes_it_and_never_as_the_app(self):
+        flows = {p.name: p.read_text() for p in (ROOT / '.github/workflows').glob('*.yml')}
+        self.assertEqual([n for n, t in flows.items() if 'rcg_sync_outage_status "' in t], ['merge-clearance-gate.yml'])
+        self.assertEqual(flows['merge-clearance-gate.yml'].count('rcg_sync_outage_status "'), 1)
+        self.assertEqual([n for n, t in flows.items() if re.search(r'^\s+statuses: write', t, re.M)], ['merge-clearance-gate.yml'])
+        self.assertNotIn('CHECK_PUBLISHER', flows['merge-clearance-gate.yml'])
 
 
 class Health(Fixture):
@@ -856,10 +1141,19 @@ class Workflow(unittest.TestCase):
         self.jobs = self.flow['jobs']
 
     def test_the_pin_switch_waits_for_the_outage_fix(self):
-        """Remove this in the change that solves #3073, not before."""
+        """The status is only known to block once GitHub has been seen to count
+        it, so the policy may name the App only after the runbook records a
+        passed live canary (#3073)."""
+        proof = re.compile(r'^\*\*Commit status canary:\*\* passed on \d{4}-\d\d-\d\d, '
+                           r'https://github\.com/nathanjohnpayne/mergepath/pull/\d+$', re.M)
+        recorded = re.findall(r'^\*\*Commit status canary:\*\*.*$', RUNBOOK.read_text(), re.M)
+        self.assertEqual(len(recorded), 1, recorded)
+        self.assertRegex('**Commit status canary:** passed on 2027-01-31, '
+                         'https://github.com/nathanjohnpayne/mergepath/pull/1', proof)
+        self.assertNotRegex('**Commit status canary:** not run.', proof)
         policy = yaml.safe_load((ROOT / '.github/review-policy.yml').read_text())
-        self.assertNotIn('publisher_app_id', policy['codex']['p1_gate'],
-                         'solve #3073 before pinning the context to the App')
+        if 'publisher_app_id' in policy['codex']['p1_gate']:
+            self.assertRegex(recorded[0], proof, 'record the passed live canary before pinning the context to the App')
 
     def test_no_trigger_can_run_another_ref(self):
         self.assertEqual(set(self.on), {'schedule', 'repository_dispatch', 'workflow_run'})
